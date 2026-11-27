@@ -114,6 +114,90 @@ python tools/collate_benchmarks.py --issue pieper/SlicerHaversack#<n>          #
 python tools/collate_benchmarks.py --issue pieper/SlicerHaversack#<n> --csv    # CSV
 ```
 
+## Batch: a cohort, measured and tracked node by node
+
+The **Batch**, **Review** and **Results** tabs run a profile of models over every CT series in
+Slicer's DICOM database, measure the results, and follow each lymph node through a patient's
+time points. The profile, `HaversackSegment/Resources/batch_lnq_cll.json`, is the LNQ-CLL
+study's:
+- the four LNQ lymph-node models;
+- every liver/spleen model in haversack's catalog (`ts.v3:total`, `ts.v2:total`,
+  `moose:clin_ct_organs`, `cads:organs`, `totalvibe:ct_bones`, `mrsegmentator:base`), so the
+  organ models can be compared.
+
+**The output holds PHI** (patient IDs, dates, accession numbers). Keep its folder local and
+outside any repository. Nothing is uploaded: the dashboard inlines its chart library.
+
+**On a Slurm cluster** (MLSC), [`cluster/`](cluster/README.md) runs the segmentation as GPU jobs
+and writes the same folders. Then:
+1. Bring the folder back to the workstation.
+2. Point **Output folder** at it and click **Run batch**. With haversack not installed (e.g. on
+   an Intel Mac), the Batch tab segments nothing; it analyzes, measures and tracks what the
+   cluster segmented, using Slicer's own Python.
+
+**Getting cases in**
+1. Bring the DICOM files down: `rclone copy <remote>:<path> <local folder>`. Use `copy`, never
+   `sync`. The database refers to the files where they are, and `sync` deletes.
+2. Choose that folder under **Batch → DICOM folder** and click **Import folder**. New files are
+   indexed in the background. **Scan** lists every series: which ones run, which are done, and
+   why the rest are skipped (localizer, not axial, too few slices, spectral map).
+3. Choose an **Output folder**, tick the models, and click **Run batch**. It is safe to stop and
+   run again: done work is skipped. When Hua exports more cases, import them and run again.
+
+**What runs**
+
+For every eligible axial CT series (thin and 5 mm alike), in patient and study-date order:
+1. **Prepare.** The series is saved as `ct.nrrd` in its own folder:
+   `subjects/<PatientID>/<StudyDate>_<Accession>/<SeriesNumber>_<desc>_<hash>/`.
+2. **Segment.** Each model runs as `haversack segment` and writes `<task>.seg.nrrd`. A model that
+   fails is recorded in `series.json`, and the batch goes on. **Retry failed models** runs it
+   again.
+3. **Analyze.** `analyze.py` runs in haversack's environment and writes `analysis.json` and
+   `nodes-<category>.seg.nrrd`. It works out:
+   - **Nodes:** each LNQ category split into nodes (26-connected, at least 0.05 mL), largest first.
+   - **Neighbours:** the structure each node sits beside, from TotalSegmentator.
+   - **Organ overlap:** how much of each model's liver and spleen is really node, so a
+     TotalSegmentator "liver" that is an abdominal node shows up.
+   - **Agreement:** liver and spleen Dice between every pair of organ models.
+   - **Field of view:** what the scan covers, so an "inguinal" node in a chest CT is flagged.
+4. **Measure.** Slicer's Segment Statistics runs with every label-map measurement and the default
+   intensity ones. It measures each category, liver and spleen per organ model, and every node.
+   The results go to `stats.csv` and `nodes.csv`.
+5. **Track.** When a patient's series change, `track.py` runs:
+   - **Time points:** the thinnest series of each study, the earliest study as baseline (T0).
+   - **Registration**, rigid, ported from LNQ-PETCT. Each later time point gets a whole-body fit
+     from organ centroids, plus a signed-distance-map fit of every TotalSegmentator structure the
+     two studies share.
+   - **Following nodes:** each node is mapped into T0's frame with the fit of the structure it
+     sits beside, then matched time point to time point by centroid and oriented bounding box.
+     Nodes can split, merge, resolve or appear.
+   - **Outputs:** `tracking/tracks.json` and `tracks.csv`. The fits are cached in
+     `tracking/reg_T<k>_to_T0.json`.
+
+A multi-day run keeps the Mac awake (`caffeinate`) while it runs. The summaries are rebuilt after
+every series:
+- `summary_series.csv`: one row per series, with the clinical sheet's columns joined on accession
+  number.
+- `summary_long.csv` and `subjects/<id>/<id>.csv`: every measurement row.
+- `summary_nodes.csv`, `summary_tracks.csv`, `agreement.csv`.
+
+**Review**
+- Pick a patient and click **Load**. Their nodes are listed largest first, each named by
+  category, number and neighbour, with the model, the volumes, the change and a status strip per
+  time point (● found, ○ resolved, + new).
+- **Timeline** shows one row per time point (axial, sagittal, coronal and 3D), each aligned on
+  the structure beside the selected node. Every row is centred on that node at one common zoom
+  with a 30 % margin, so growth and shrinkage read as a change of size.
+- **Animate 4-up** cross-fades from each time point to the next.
+
+**Results**
+- Point it at the clinical CSV (any accession-number column) and click **Rebuild summaries**.
+- **Open dashboard** writes `dashboard.html` into the output folder and shows it: a subject over
+  time (nodes, organs, a clinical column), their nodes' tracks, the cohort, and organ-model
+  agreement.
+- Clicking a point loads that series. Clicking a node opens it in Review; Slicer asks once to
+  allow the page to run Python.
+
 ## Settings (Setup → Advanced)
 
 - **Home**: where the environment (`env/`), its downloads (`uv-cache/`, `python/`), the extra
@@ -126,10 +210,17 @@ python tools/collate_benchmarks.py --issue pieper/SlicerHaversack#<n> --csv    #
 
 ## Tests
 
-- The Slicer-free parts (the fetcher, the license gate, the environment commands, the catalog,
-  log tailing, uv progress, benchmark reports and the collate script):
-  `python -m pytest HaversackSegment/Testing/Python`.
-- In Slicer, the module's self-test also covers the QProcess runner in both output modes.
+- The Slicer-free parts: `python -m pytest HaversackSegment/Testing/Python`.
+  - Covered: the fetcher, the license gate, the environment commands, the catalog, log tailing, uv
+    progress, benchmark reports, the collate script, and the batch's series rule, bookkeeping,
+    summaries and dashboard.
+  - The registration and tracking tests need numpy, scipy and SimpleITK. Run them with
+    haversack's environment: `~/.slicer-haversack/env/bin/python -m pytest
+    HaversackSegment/Testing/Python`, after `uv pip install --python
+    ~/.slicer-haversack/env/bin/python pytest`.
+  - The registration tests are SlicerLive's distance-map recovery tests, ported.
+- In Slicer, the module's self-test also covers the QProcess runner in both output modes, the
+  batch's Segment Statistics, and the timeline layout.
 
 ## License
 

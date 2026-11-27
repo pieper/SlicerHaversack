@@ -41,7 +41,7 @@ import slicer
 
 from .logtail import LogTail
 
-PREFIXES = ("haversack> ", "fetch> ")
+PREFIXES = ("haversack> ", "fetch> ", "analyze> ", "track> ")
 WATCHDOG_MS = 500          # how often the fallback looks
 SILENT_S = 1.0             # how long without a readyRead before it does
 FILE_POLL_MS = 250         # file mode's read interval

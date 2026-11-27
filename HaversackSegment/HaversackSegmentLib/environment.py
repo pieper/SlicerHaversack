@@ -192,6 +192,30 @@ def host_info() -> dict:
     return info
 
 
+def unsupported_reason(host: dict) -> str | None:
+    """Why haversack cannot run on this machine at all, or None. An Intel Mac: torch stopped
+    publishing macOS x86_64 wheels after 2.2.2, and haversack needs 2.7 or later (and the AMD GPUs
+    of Intel Macs are reachable only through those old builds' MPS)."""
+    if host.get("system") == "Darwin" and not host.get("hardware_arm64"):
+        return ("This is an Intel Mac. haversack needs torch 2.7 or later, and torch publishes no "
+                "macOS builds for Intel after 2.2.2, so it cannot be installed here (and its AMD GPU "
+                "cannot be used). Run the segmentation on an Apple Silicon Mac or a Linux/Windows "
+                "machine with a CUDA card, or on this Mac's CPU inside a Linux container.")
+    return None
+
+
+def quarantined(path) -> bool:
+    """Whether macOS has quarantined an application bundle (downloaded and never cleared); its
+    PythonSlicer launcher then refuses to start python-real, and pip_install fails."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        r = subprocess.run(["xattr", "-p", "com.apple.quarantine", str(path)], capture_output=True, timeout=5)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def expected_machine(host: dict) -> str | None:
     """The architecture the environment's Python must report, where it matters: arm64 on an
     Apple Silicon Mac. None elsewhere (any interpreter uv picks is the machine's)."""

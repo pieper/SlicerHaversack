@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from slicer.ScriptedLoadableModule import (
     ScriptedLoadableModuleWidget,
 )
 
-from HaversackSegmentLib import benchmark, catalog, environment, fetch_model, stepprogress
+from HaversackSegmentLib import batch, batchrun, benchmark, catalog, dashboard, environment, fetch_model, review, stepprogress
 from HaversackSegmentLib.remover import TreeRemover
 from HaversackSegmentLib.runner import CommandRunner
 
@@ -48,7 +49,11 @@ class HaversackSegment(ScriptedLoadableModule):
             "Segment a volume with haversack: TotalSegmentator, MOOSE, MRSegmentator, CADS and "
             "the rest of haversack's catalog, the LNQ lymph-node models, and extra models such as "
             "PanTS whose license you accept before download. Models run in a separate Python "
-            "environment the module installs (button at the top), on the GPU when there is one."
+            "environment the module installs (button at the top), on the GPU when there is one. "
+            "The Batch tab runs a profile of models (the LNQ-CLL study's: four lymph-node models and "
+            "every liver/spleen model) over the DICOM database, measures the results with Segment "
+            "Statistics, and follows each node through a patient's time points; the Review tab shows "
+            "them node by node, and Results opens the dashboard."
         )
         parent.acknowledgementText = (
             "haversack: https://github.com/mhalle/haversack. LNQ: https://lnqproject.org. "
@@ -233,15 +238,29 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         self._quiet: list = []          # runners listing models, alive until they finish
         self._bench = None
         self._recent: list = []
+        self._batchRun = None           # batchrun.BatchRun while a batch runs
+        self._folderImport = None       # batchrun.FolderImport while a folder is indexed
+        self._dashboardWindow = None
+        self._profile = batch.load_profile()
 
     # ----- UI construction -----
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
         self.layout.addWidget(self._buildSetupSection())
-        self.layout.addWidget(self._buildInputSection())
-        self.layout.addWidget(self._buildModelSection())
-        self.layout.addWidget(self._buildRunSection())
+        self._tabs = qt.QTabWidget()
+        segmentTab = qt.QWidget()
+        col = qt.QVBoxLayout(segmentTab)
+        col.addWidget(self._buildInputSection())
+        col.addWidget(self._buildModelSection())
+        col.addWidget(self._buildRunSection())
+        self._tabs.addTab(segmentTab, "Segment")
+        self._tabs.addTab(self._buildBatchTab(), "Batch")
+        self._review = review.ReviewPanel(self._batchOutput, self._log)
+        self._tabs.addTab(self._review.widget, "Review")
+        self._tabs.addTab(self._buildResultsTab(), "Results")
+        self._tabs.connect("currentChanged(int)", self._onTabChanged)
+        self.layout.addWidget(self._tabs)
         self.layout.addWidget(self._buildProgressSection(), 1)
         self._runner = self._newRunner()
         self._runner.progressEvent.connect(self._onEvent)
@@ -381,6 +400,125 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self._cancelButton, 0)
         return box
 
+    def _buildBatchTab(self):
+        import ctk
+        tab = qt.QWidget()
+        lay = qt.QVBoxLayout(tab)
+        form = qt.QFormLayout()
+        lay.addLayout(form)
+        self._importPath = ctk.ctkPathLineEdit()
+        self._importPath.filters = ctk.ctkPathLineEdit.Dirs
+        self._importPath.currentPath = self.logic.setting("BatchImportFolder", "")
+        self._importPath.toolTip = ("A folder of DICOM files, e.g. the cases `rclone copy` brought down from Dropbox. "
+                                    "Import indexes new files into Slicer's DICOM database and leaves them where "
+                                    "they are - so keep the folder, and use `rclone copy`, not `sync`.")
+        self._importButton = qt.QPushButton("Import folder")
+        self._importButton.connect("clicked()", self._onImportClicked)
+        row = qt.QHBoxLayout()
+        row.addWidget(self._importPath, 1)
+        row.addWidget(self._importButton)
+        form.addRow("DICOM folder:", row)
+        self._outputPath = ctk.ctkPathLineEdit()
+        self._outputPath.filters = ctk.ctkPathLineEdit.Dirs
+        self._outputPath.currentPath = self.logic.setting("BatchOutput", "")
+        self._outputPath.toolTip = ("Where every series' results, the per-subject CSVs, the summaries and the node "
+                                    "tracks go. It holds patient IDs, dates and accession numbers: keep it local, "
+                                    "outside any repository.")
+        self._outputPath.connect("currentPathChanged(QString)",
+                                 lambda p: self.logic.setSetting("BatchOutput", str(p)))
+        form.addRow("Output folder:", self._outputPath)
+        self._batchModels = qt.QListWidget()
+        self._batchModels.setMaximumHeight(170)
+        self._batchModels.toolTip = ("The profile's models (Resources/batch_lnq_cll.json). Unticking one skips it; "
+                                     "ticking one later runs only it on the series already done.")
+        chosen = [t for t in self.logic.setting("BatchTasks", "").split(",") if t]
+        for m in self._profile["models"]:
+            item = qt.QListWidgetItem(f"{m['task']}   ({m['role']}{': ' + m['category'] if m.get('category') else ''})")
+            item.setFlags(item.flags() | qt.Qt.ItemIsUserCheckable)
+            on = (m["task"] in chosen) if chosen else m.get("default", True)
+            item.setCheckState(qt.Qt.Checked if on else qt.Qt.Unchecked)
+            item.setData(qt.Qt.UserRole, m["task"])
+            if m.get("note"):
+                item.setToolTip(m["note"])
+            self._batchModels.addItem(item)
+        self._batchModels.connect("itemChanged(QListWidgetItem*)", lambda _i: self.logic.setSetting(
+            "BatchTasks", ",".join(self._batchTasks())))
+        form.addRow("Models:", self._batchModels)
+        opts = qt.QHBoxLayout()
+        self._retryCheck = qt.QCheckBox("Retry failed models")
+        self._retryCheck.toolTip = "Off: a model that failed on a series is not tried again there."
+        self._workersSpin = qt.QSpinBox()
+        self._workersSpin.setRange(1, 64)
+        self._workersSpin.setValue(int(self.logic.setting("BatchWorkers", str(max(1, min(8, (os.cpu_count() or 2) // 2))))))
+        self._workersSpin.toolTip = "Processes for the per-structure registrations (CPU)."
+        self._workersSpin.connect("valueChanged(int)", lambda v: self.logic.setSetting("BatchWorkers", str(v)))
+        opts.addWidget(self._retryCheck)
+        opts.addStretch(1)
+        opts.addWidget(qt.QLabel("Registration workers:"))
+        opts.addWidget(self._workersSpin)
+        form.addRow(opts)
+        buttons = qt.QHBoxLayout()
+        self._scanButton = qt.QPushButton("Scan")
+        self._scanButton.toolTip = "List the database's series, which ones run, and what is done; runs nothing."
+        self._scanButton.connect("clicked()", self._onScanClicked)
+        self._batchButton = qt.QPushButton("Run batch")
+        self._batchButton.toolTip = ("Segment, analyze and measure every eligible series that still needs it, then "
+                                     "track each patient's nodes. Safe to stop and run again: done work is skipped.")
+        self._batchButton.connect("clicked()", self._onBatchClicked)
+        self._batchCancel = qt.QPushButton("Cancel")
+        self._batchCancel.enabled = False
+        self._batchCancel.connect("clicked()", self._onCancelClicked)
+        buttons.addWidget(self._scanButton)
+        buttons.addWidget(self._batchButton, 1)
+        buttons.addWidget(self._batchCancel)
+        lay.addLayout(buttons)
+        self._batchStatus = qt.QLabel("")
+        self._batchStatus.wordWrap = True
+        lay.addWidget(self._batchStatus)
+        self._seriesTable = qt.QTableWidget(0, 9)
+        self._seriesTable.setHorizontalHeaderLabels(["Patient", "Date", "Accession", "#", "Description", "mm",
+                                                     "Slices", "Status", "Why / notes"])
+        self._seriesTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self._seriesTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
+        self._seriesTable.verticalHeader().setVisible(False)
+        self._seriesTable.setSortingEnabled(True)
+        self._seriesTable.setMinimumHeight(200)
+        lay.addWidget(self._seriesTable, 1)
+        return tab
+
+    def _buildResultsTab(self):
+        import ctk
+        tab = qt.QWidget()
+        lay = qt.QVBoxLayout(tab)
+        form = qt.QFormLayout()
+        lay.addLayout(form)
+        self._clinicalPath = ctk.ctkPathLineEdit()
+        self._clinicalPath.filters = ctk.ctkPathLineEdit.Files
+        self._clinicalPath.nameFilters = ["CSV (*.csv)"]
+        self._clinicalPath.currentPath = self.logic.setting("BatchClinical", "")
+        self._clinicalPath.toolTip = ("The clinical sheet (iwCLL SPD, % change, liver/spleen, overall response) as "
+                                      "CSV with an accession-number column; its columns are joined to "
+                                      "summary_series.csv as clin_*.")
+        self._clinicalPath.connect("currentPathChanged(QString)",
+                                   lambda p: self.logic.setSetting("BatchClinical", str(p)))
+        form.addRow("Clinical CSV:", self._clinicalPath)
+        row = qt.QHBoxLayout()
+        rebuild = qt.QPushButton("Rebuild summaries")
+        rebuild.toolTip = "Rebuild every CSV summary from the series folders (and join the clinical sheet)."
+        rebuild.connect("clicked()", self._onRebuildClicked)
+        self._dashboardButton = qt.QPushButton("Open dashboard")
+        self._dashboardButton.connect("clicked()", self._onDashboardClicked)
+        folder = qt.QPushButton("Show folder")
+        folder.connect("clicked()", lambda: qt.QDesktopServices.openUrl(qt.QUrl.fromLocalFile(self._batchOutput())))
+        for b in (rebuild, self._dashboardButton, folder):
+            row.addWidget(b)
+        lay.addLayout(row)
+        self._resultsInfo = qt.QLabel("")
+        self._resultsInfo.wordWrap = True
+        lay.addWidget(self._resultsInfo)
+        lay.addStretch(1)
+        return tab
+
     def _buildProgressSection(self):
         box = self._progressBox = ctk_collapsible("Progress")
         lay = qt.QVBoxLayout(box)
@@ -401,7 +539,8 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
 
     def _busy(self) -> bool:
         return (self._runner is not None and (self._runner.isRunning() or bool(self._steps))) \
-            or self._remover is not None
+            or self._remover is not None or (self._batchRun is not None and self._batchRun.active) \
+            or self._folderImport is not None
 
     def _refreshEnvironmentState(self):
         """The environment's status and the model list. Checking haversack and listing its catalog
@@ -417,7 +556,8 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
                                         "Install did not finish. Click Install again; Diagnose and the log "
                                         "below say why it stopped.")
             else:
-                self._envStatus.text = f"Not installed. Install creates {env.venv} (about 2 GB with torch)."
+                self._envStatus.text = (environment.unsupported_reason(environment.host_info()) or
+                                        f"Not installed. Install creates {env.venv} (about 2 GB with torch).")
             self._installButton.text = "Install"
             self._showModels(extra)
             return
@@ -530,6 +670,16 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
             b.enabled = not busy
         self._benchButton.enabled = not busy and installed
         self._cancelButton.enabled = busy
+        if hasattr(self, "_batchButton"):
+            self._batchButton.enabled = not busy
+            self._batchButton.toolTip = (
+                "Segment, analyze and measure every eligible series that still needs it, then track each patient."
+                if installed else
+                "haversack is not installed here, so nothing is segmented: series segmented elsewhere (the cluster's "
+                "batch folder) are analyzed, measured with Segment Statistics and tracked.")
+            for b in (self._scanButton, self._importButton):
+                b.enabled = not busy
+            self._batchCancel.enabled = busy
 
     def _onSettingEdited(self, key, edit):
         self.logic.setSetting(key, edit.text.strip())
@@ -624,6 +774,18 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
                 self._log(f"haversack error ({ev.get('kind')}): {ev.get('message')}")
             elif kind == "log":
                 self._log(ev.get("message", ""))
+            return
+        if ev["source"] in ("analyze", "track"):        # the batch's own background steps
+            if kind == "progress":
+                if ev.get("fraction") is not None:
+                    self._setFraction(float(ev["fraction"]))
+                self._stepText = f"{self._stepLabel}: {ev.get('detail') or ''}".rstrip(": ")
+                self._render()
+            elif kind == "done":
+                self._log(f"  {ev['source']}: " + ", ".join(f"{k} {v}" for k, v in ev.items()
+                                                          if k not in ("event", "source", "warnings")))
+            elif kind == "error":
+                self._log(f"{ev['source']} error: {ev.get('message')}")
             return
         done = ev.get("bytes") if "bytes" in ev else ev.get("bytes_done")
         total = ev.get("total") if "total" in ev else ev.get("bytes_total")
@@ -772,6 +934,10 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         self._logView.clear()
         env = self.logic.env
         host = environment.host_info()
+        unsupported = environment.unsupported_reason(host)
+        if unsupported:                                  # it would fail at torch, after a long download
+            self._status(unsupported)
+            return
         self._beginSetupJob("Installing")
         self._status("Installing: adding uv to Slicer's Python…")
         slicer.app.processEvents()                       # show that before pip_install blocks
@@ -780,7 +946,14 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         except Exception as exc:
             logging.exception("uv install failed")
             self._endSetupJob()
-            self._status(f"Could not install uv into Slicer's Python: {exc}")
+            bundle = Path(slicer.app.applicationDirPath()).parents[1] if sys.platform == "darwin" else None
+            if bundle is not None and environment.quarantined(bundle):
+                self._status(f"Could not install uv into Slicer's Python: macOS has quarantined {bundle}, so "
+                             "Slicer's own Python launcher refuses to start (\"Application is NOT executable … "
+                             "python-real\"). Clear the flag, restart Slicer and click Install again:\n"
+                             f"  xattr -dr com.apple.quarantine '{bundle}'")
+            else:
+                self._status(f"Could not install uv into Slicer's Python: {exc}")
             self._refreshEnvironmentState()
             return
         for line in self.logic.diagnosticsHeader():
@@ -976,10 +1149,200 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         self._steps = []
         self._bench = None
         if self._runner.isRunning():
-            self._runner.cancel()
+            self._runner.cancel()                        # _stopRun tells the batch
+        elif self._batchRun is not None and self._batchRun.active:
+            self._batchRun.stopped("cancelled")          # between steps
         if self._remover is not None:
             self._finishRemoving()                       # done() reports what is left
         self._refreshRunButton()
+
+    def runSteps(self, steps, onAllDone):
+        """Run ``steps`` (``(label, command, clean_env, on_ok[, on_fail[, echo]])``) on the queue,
+        then ``onAllDone()`` - the batch's way in, sharing Segment's runner and Cancel."""
+        self._steps = list(steps)
+        self._onAllDone = onAllDone
+        self._progressBox.collapsed = False
+        self._startJob()
+
+    # ----- batch -----
+
+    def _batchOutput(self) -> str:
+        return str(self._outputPath.currentPath or "").strip() if hasattr(self, "_outputPath") else ""
+
+    def _batchTasks(self) -> list:
+        return [self._batchModels.item(i).data(qt.Qt.UserRole) for i in range(self._batchModels.count)
+                if self._batchModels.item(i).checkState() == qt.Qt.Checked]
+
+    def _onTabChanged(self, index):
+        if self._tabs.tabText(index) == "Review":
+            self._review.refreshPatients()
+
+    def _onImportClicked(self):
+        folder = str(self._importPath.currentPath or "").strip()
+        if not folder or not Path(folder).is_dir():
+            self._batchStatus.text = "Choose the folder of DICOM files to import."
+            return
+        if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
+            self._batchStatus.text = "Slicer's DICOM database is not open: open the DICOM module once to create it."
+            return
+        self.logic.setSetting("BatchImportFolder", folder)
+        self._batchStatus.text = f"Indexing {folder} into the DICOM database…"
+
+        def done(text):
+            self._folderImport = None
+            self._batchStatus.text = text.capitalize() + ". Scan to see what will run."
+            self._log(text)
+            self._refreshRunButton()
+            self._onScanClicked()
+        try:
+            self._folderImport = batchrun.FolderImport(folder, done)
+        except Exception as exc:
+            logging.exception("import")
+            self._folderImport = None
+            self._batchStatus.text = f"Import failed: {exc}"
+        self._refreshRunButton()
+
+    def _onScanClicked(self):
+        if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
+            self._batchStatus.text = "Slicer's DICOM database is not open: open the DICOM module once to create it."
+            return
+        out = self._batchOutput()
+        records = batchrun.scan_database(self._profile["series_rule"])
+        tasks = self._batchTasks()
+        self._seriesTable.setSortingEnabled(False)
+        self._seriesTable.setRowCount(len(records))
+        counts = {}
+        for r, rec in enumerate(records):
+            status = "skipped"
+            if rec["eligible"]:
+                sdir = batch.series_dir(out, rec) if out else None
+                status = batch.series_status(batch.load_state(sdir) if sdir else None, sdir, tasks) if sdir else "pending"
+            counts[status] = counts.get(status, 0) + 1
+            why = ", ".join(rec["reasons"] if not rec["eligible"] else rec["notes"])
+            for c, v in enumerate([rec.get("patient_id"), rec.get("study_date"), rec.get("accession"),
+                                   rec.get("series_number"), rec.get("series_description"), rec.get("slice_thickness"),
+                                   str(rec.get("n_instances")), status, why]):
+                self._seriesTable.setItem(r, c, qt.QTableWidgetItem(str(v or "")))
+        self._seriesTable.setSortingEnabled(True)
+        self._seriesTable.resizeColumnsToContents()
+        patients = len({rec.get("patient_id") for rec in records})
+        self._batchStatus.text = (f"{len(records)} series of {patients} patients: "
+                                  + ", ".join(f"{n} {s}" for s, n in sorted(counts.items()))
+                                  + ("" if out else ". Choose an output folder to see what is done."))
+
+    def _onBatchClicked(self):
+        out = self._batchOutput()
+        if not out:
+            self._batchStatus.text = "Choose an output folder first."
+            return
+        if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
+            self._batchStatus.text = "Slicer's DICOM database is not open: open the DICOM module once to create it."
+            return
+        tasks = self._batchTasks()
+        if not tasks:
+            self._batchStatus.text = "Tick at least one model."
+            return
+        self._logView.clear()
+        self._batchRun = batchrun.BatchRun(
+            self, out, self._profile, tasks, device=self._deviceCombo.currentText,
+            retry_failed=self._retryCheck.checked, workers=self._workersSpin.value,
+            clinical=str(self._clinicalPath.currentPath or "") or None, on_update=self._onBatchUpdate)
+        try:
+            self._batchRun.start()
+        except Exception as exc:
+            logging.exception("batch")
+            self._batchRun.active = False
+            self._batchStatus.text = f"The batch could not start: {exc}"
+        self._refreshRunButton()
+
+    def _onBatchUpdate(self, text, changed=False):
+        self._batchStatus.text = text
+        if changed and not (self._batchRun and self._batchRun.active):
+            self._refreshRunButton()
+
+    def _onRebuildClicked(self):
+        out = self._batchOutput()
+        if not out:
+            self._resultsInfo.text = "Set the output folder on the Batch tab first."
+            return
+        counts = batch.rebuild_summaries(out, self._profile, str(self._clinicalPath.currentPath or "") or None)
+        self._resultsInfo.text = (f"{counts['series']} series of {counts['subjects']} subjects, {counts['nodes']} nodes, "
+                                  f"{counts['tracks']} node tracks; {counts['clinical_matched']} series matched the "
+                                  "clinical sheet." + "".join(f"\n{p}" for p in counts["problems"]))
+
+    def _onDashboardClicked(self):
+        out = self._batchOutput()
+        if not out or not (Path(out) / "summary_series.csv").is_file():
+            self._resultsInfo.text = "No summaries yet: run the batch (or Rebuild summaries) first."
+            return
+        if self._dashboardWindow is None:
+            win = qt.QWidget()
+            win.setWindowTitle("LNQ-CLL batch")
+            win.setWindowFlags(qt.Qt.Window)
+            lay = qt.QVBoxLayout(win)
+            lay.setContentsMargins(0, 0, 0, 0)
+            self._webWidget = slicer.qSlicerWebWidget()
+            lay.addWidget(self._webWidget)
+            win.resize(1400, 950)
+            self._dashboardWindow = win
+        # a file, not setHtml: QtWebEngine refuses inline pages over 2 MB, which a cohort's data
+        # plus the inlined library soon is. It lives in the (local) output folder with the data.
+        page = Path(out) / "dashboard.html"
+        batch.atomic_write_text(page, dashboard.build_html(out, self._profile))
+        self._webWidget.setUrl(qt.QUrl.fromLocalFile(str(page)).toString())
+        self._dashboardWindow.show()
+        self._dashboardWindow.raise_()
+
+    def loadBatchSeries(self, series_folder):
+        """One series of the batch, as it was measured: the CT, the nodes in their category colours,
+        liver and spleen; the views on its largest node. (The dashboard calls this.)"""
+        sdir = Path(self._batchOutput()) / series_folder
+        review.clear_scene()
+        volume = slicer.util.loadVolume(str(sdir / "ct.nrrd"))
+        volume.SetAttribute(review.TAG, "1")
+        volume.GetDisplayNode().SetAutoWindowLevel(False)
+        volume.GetDisplayNode().SetWindowLevel(400, 40)
+        largest = None
+        for p in sorted(sdir.glob("nodes-*.seg.nrrd")):
+            seg = slicer.util.loadSegmentation(str(p))
+            seg.SetAttribute(review.TAG, "1")
+            seg.CreateClosedSurfaceRepresentation()
+            s = seg.GetSegmentation()
+            if s.GetNumberOfSegments():
+                center = seg.GetSegmentCenterRAS(s.GetNthSegmentID(0))
+                ml = next((n["ml"] for n in (batch.read_json(sdir / "analysis.json") or {}).get("nodes") or []
+                           if n["node_id"] == s.GetNthSegmentID(0)), 0)
+                if largest is None or ml > largest[0]:
+                    largest = (ml, center)
+        state = batch.load_state(sdir) or {}
+        anatomy = next((t for t in self._profile.get("anatomy_models") or [] if batch.model_done(state, sdir, t)), None)
+        if anatomy:
+            seg = slicer.util.loadSegmentation(str(sdir / batch.task_file(anatomy)))
+            seg.SetAttribute(review.TAG, "1")
+            d, s = seg.GetDisplayNode(), seg.GetSegmentation()
+            for i in range(s.GetNumberOfSegments()):
+                d.SetSegmentVisibility(s.GetNthSegmentID(i), s.GetNthSegment(i).GetName().lower() in self._profile["organs"])
+            d.SetOpacity2DFill(0.1)
+        slicer.app.layoutManager().setLayout(review.FOUR_UP)
+        slicer.util.setSliceViewerLayers(background=volume, fit=True)
+        if largest is not None:
+            slicer.modules.markups.logic().JumpSlicesToLocation(*largest[1], True)
+        self._status(f"Loaded {series_folder}.")
+
+    def openReview(self, patient_id, track_id=None, k=None):
+        """The Review tab on a patient, and on one of their node tracks. (The dashboard calls this.)"""
+        self._tabs.setCurrentIndex(next(i for i in range(self._tabs.count) if self._tabs.tabText(i) == "Review"))
+        panel = self._review
+        panel.refreshPatients()
+        i = next((i for i in range(panel.patientCombo.count) if panel.patientCombo.itemData(i) == patient_id), -1)
+        if i < 0:
+            self._status(f"No tracks for {patient_id} yet.")
+            return
+        panel.patientCombo.setCurrentIndex(i)
+        if panel.review is None or panel.review.patient_id != patient_id:
+            panel.onLoad()
+        if track_id:
+            panel.select(track_id)
 
     # ----- the step queue -----
 
@@ -1048,6 +1411,8 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         if self._workDir is not None:
             self._log(f"run files kept in {self._workDir}")
             self._workDir = None
+        if self._batchRun is not None and self._batchRun.active:
+            self._batchRun.stopped(message)
         self._refreshRunButton()
         self._refreshEnvironmentState()
 
@@ -1086,10 +1451,14 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
     def cleanup(self):
         if getattr(self, "_heartbeat", None) is not None:
             self._heartbeat.stop()
+        if self._batchRun is not None and self._batchRun.active:
+            self._batchRun.stopped("the module was closed")
         if self._runner is not None and self._runner.isRunning():
             self._steps = []
             self._runner.cancel()
         self._remover = None
+        if getattr(self, "_review", None) is not None:
+            self._review.cleanup()
 
 
 def ctk_collapsible(title, collapsed=False):
@@ -1116,6 +1485,51 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         self.test_extra_models_are_listed()
         self.test_fetch_refuses_without_the_license()
         self.test_runner_parses_events()
+        self.test_segment_statistics_of_nodes()
+        self.test_timeline_layout()
+
+    def test_segment_statistics_of_nodes(self):
+        """The batch's Segment Statistics: every label-map measurement and the intensity ones,
+        per segment, on a synthetic CT with two "nodes"."""
+        import numpy as np
+        volume = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "ct")
+        arr = np.full((20, 30, 30), -100, dtype=np.int16)
+        arr[5:10, 5:10, 5:10] = 40
+        volume.SetSpacing(2, 2, 2)
+        slicer.util.updateVolumeFromArray(volume, arr)
+        seg = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "nodes")
+        seg.CreateDefaultDisplayNodes()
+        seg.SetReferenceImageGeometryParameterFromVolumeNode(volume)
+        labels = np.zeros(arr.shape, dtype=np.uint8)
+        labels[5:10, 5:10, 5:10] = 1                       # 125 voxels of 8 mm3 = 1 mL
+        labels[12:14, 20:22, 20:22] = 2
+        for value, sid in ((1, "mediastinal-01"), (2, "mediastinal-02")):
+            seg.GetSegmentation().AddEmptySegment(sid, sid)
+            slicer.util.updateSegmentBinaryLabelmapFromArray((labels == value).astype(np.uint8), seg, sid, volume)
+        stats = batchrun.segment_statistics(seg, volume, ["mediastinal-01", "mediastinal-02"])
+        self.assertAlmostEqual(stats["mediastinal-01"]["volume_cm3"], 1.0, places=3)
+        self.assertAlmostEqual(stats["mediastinal-01"]["hu_mean"], 40.0, places=3)
+        for key in ("centroid_ras", "obb_origin_ras", "obb_diameter_mm", "obb_direction_ras_x", "feret_diameter_mm",
+                    "elongation", "flatness", "roundness", "surface_area_mm2", "principal_moments"):
+            self.assertIn(key, stats["mediastinal-01"])
+        row = batch.flatten_stats(stats["mediastinal-02"])
+        self.assertIn("centroid_ras_s", row)
+        self.assertIn("obb_diameter_mm_2", row)
+
+    def test_timeline_layout(self):
+        """One row per time point, four views each, each row its own view group."""
+        if slicer.app.layoutManager() is None:
+            return
+        review.set_layout(review.LAYOUT_ID, review.timeline_layout_xml([(0, "T0"), (1, "T1"), (3, "T3")]))
+        lm = slicer.app.layoutManager()
+        for k in (0, 1, 3):
+            for short, orientation in review.ORIENTATIONS:
+                w = lm.sliceWidget(f"T{k}{short}")
+                self.assertIsNotNone(w, f"T{k}{short}")
+                self.assertEqual(w.mrmlSliceNode().GetViewGroup(), k + 1)
+                self.assertEqual(w.mrmlSliceNode().GetOrientation(), orientation)
+            self.assertIsNotNone(review.three_d_widget(f"T{k}3D"))
+        lm.setLayout(review.FOUR_UP)
 
     def test_extra_models_are_listed(self):
         manifest = fetch_model.load_manifest()
@@ -1135,7 +1549,9 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         lines = ['haversack> {"event": "progress", "fraction": 0.5}', 'fetch> {"event": "done"}',
                  "plain line"]
         for mode in ("pipe", "file"):
-            runner = CommandRunner(output_mode=mode)
+            # parented, and deleted below: a parentless QProcess outliving the application
+            # crashed Slicer on exit
+            runner = CommandRunner(slicer.app, output_mode=mode)
             events, finished = [], []
             runner.progressEvent.connect(lambda t: events.append(json.loads(t)))
             runner.finished.connect(lambda c, s: finished.append((c, s)))
@@ -1156,3 +1572,4 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
             self.assertEqual(runner.stdoutLines, ["/some/folder"], mode)
             self.assertEqual(sum(v for k, v in runner.delivery.items() if k != "mode"), 4, mode)
             self.assertTrue(Path(runner.logFile).is_file(), mode)
+            runner.deleteLater()

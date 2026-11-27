@@ -1,0 +1,61 @@
+{
+  "id": "lnq-cll",
+  "title": "LNQ-CLL: lymph nodes, liver and spleen, tracked across time points",
+  "version": 1,
+  "models": [
+    {"task": "lnq:abdominopelvic-v1", "role": "nodes", "category": "abdominopelvic", "label": "retro"},
+    {"task": "lnq:axillary-v1", "role": "nodes", "category": "axillary", "label": "axillary_ln"},
+    {"task": "lnq:inguinal-v1", "role": "nodes", "category": "inguinal", "label": "inguinal_ln"},
+    {"task": "lnq:mediastinal-v1", "role": "nodes", "category": "mediastinal", "label": "mediastinal_ln"},
+    {"task": "ts.v3:total", "role": "organs"},
+    {"task": "ts.v2:total", "role": "organs"},
+    {"task": "moose:clin_ct_organs", "role": "organs"},
+    {"task": "cads:organs", "role": "organs"},
+    {"task": "totalvibe:ct_bones", "role": "organs"},
+    {"task": "mrsegmentator:base", "role": "organs",
+     "note": "haversack describes it as usable on CT; it runs fold 0 by default"},
+    {"task": "ts.v2:total_fast", "role": "organs", "default": false,
+     "note": "3 mm; for a quick first trial of the pipeline"}
+  ],
+  "categories": {
+    "abdominopelvic": {"color": [120, 220, 120], "snomed": "65150001", "term": "Intra-abdominal lymph node"},
+    "axillary": {"color": [255, 150, 100], "snomed": "68171009", "term": "Axillary lymph node group"},
+    "inguinal": {"color": [240, 220, 60], "snomed": "39937001", "term": "Inguinal lymph node"},
+    "mediastinal": {"color": [200, 100, 230], "snomed": "91186003", "term": "Mediastinal lymph node"}
+  },
+  "organs": ["liver", "spleen"],
+  "anatomy_models": ["ts.v3:total", "ts.v2:total", "ts.v2:total_fast"],
+  "series_rule": {
+    "min_slices": 20,
+    "axial_min_cos": 0.8,
+    "reject_spectral": true,
+    "reject_derived_secondary": true,
+    "reject_reformats": true,
+    "reject_tokens": ["LOCALIZER", "SCOUT", "TOPOGRAM", "TOPO"],
+    "sharp_kernel_pattern": "LUNG|BONE|SHARP"
+  },
+  "nodes": {"min_node_ml": 0.05, "shell_mm": 3.0, "search_mm": 30.0},
+  "registration": {
+    "global_structures": ["kidney_left", "kidney_right", "lung_upper_lobe_left", "lung_lower_lobe_left",
+                          "lung_upper_lobe_right", "lung_middle_lobe_right", "lung_lower_lobe_right",
+                          "heart", "urinary_bladder", "stomach", "pancreas", "gallbladder"],
+    "exclude_references": ["spleen"],
+    "min_structure_ml": 4.0,
+    "min_extent_ratio": 0.85,
+    "min_improvement": 0.9,
+    "tries": 6,
+    "iso_mm": 1.5,
+    "pad_mm": 36.0,
+    "clamp_mm": 30.0,
+    "samples": 20000,
+    "max_iterations": 60
+  },
+  "matching": {
+    "gate_min_mm": 15.0,
+    "gate_diameter_factor": 0.75,
+    "category_penalty": 0.5,
+    "overlap_weight": 1.0,
+    "split_overlap": 0.3,
+    "obb_lattice": 8
+  }
+}

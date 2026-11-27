@@ -337,3 +337,11 @@ class TestTreeRemover:
     def test_nothing_to_remove(self, tmp_path):
         r = remover.TreeRemover([tmp_path / "absent"])
         assert r.done and not r.step() and r.fraction() is None
+
+
+def test_an_intel_mac_is_refused_before_the_install_starts():
+    """torch >= 2.7 has no macOS x86_64 wheels, so Install says so instead of failing at torch."""
+    assert "Intel Mac" in environment.unsupported_reason({"system": "Darwin", "hardware_arm64": False})
+    assert environment.unsupported_reason({"system": "Darwin", "hardware_arm64": True}) is None
+    assert environment.unsupported_reason({"system": "Linux", "hardware_arm64": False}) is None
+    assert environment.unsupported_reason({"system": "Windows", "hardware_arm64": False}) is None

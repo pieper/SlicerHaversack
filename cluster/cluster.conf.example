@@ -1,0 +1,43 @@
+# cluster.conf - the LNQ-CLL batch on the Martinos MLSC cluster.
+#
+# Copy to $ROOT/cluster.conf (default /vast/lnq/lnq-cll/cluster.conf), edit, and run.sh finds it
+# (or pass --conf). Sourced by run.sh, which turns these into sbatch flags.
+#
+# Etiquette (https://it.martinos.org/mlsc-etiquette/): explicit --mem/--time, CPU work on basic,
+# GPU arrays at most GPU_CONCURRENCY at a time (6-8, less when `showpending` says the queue is busy),
+# ~3 CPUs per GPU.
+
+ACCOUNT=lnqmlsc
+
+# ---- paths (the data holds PHI: it stays on /vast, and goes back to the workstation via Dropbox)
+ROOT=/vast/lnq/lnq-cll
+DICOM=$ROOT/dicom                 # rclone'd from Dropbox
+OUT=$ROOT/batch                   # the batch folder: one folder per series, summaries, logs
+ENV=$ROOT/env                     # haversack's environment (setup)
+WEIGHTS=$ROOT/weights             # every model's weights (TOTALSEG_WEIGHTS_PATH)
+CACHE=$ROOT/cache                 # uv, haversack and other caches - never the home quota
+
+# ---- haversack
+PYTHON_VERSION=3.12               # a uv-managed CPython: the nodes share no system python
+TORCH_BACKEND=cu126               # NVIDIA driver 580 on every GPU node (probe 2026-09-22)
+HAVERSACK_SPEC="haversack @ git+https://github.com/pieper/haversack@slicerhaversack"
+TASKS=""                          # empty: the profile's default models (4 LNQ + 6 liver/spleen)
+
+# ---- partitions and resources
+CPU_PARTITION=basic
+GPU_PARTITION=rtx6000             # rtx6000 = Quadro RTX 6000 24 GB; rtx8000 = RTX A6000 48 GB;
+                                  # dgx-a100 = A100 40 GB (the A100 was ~20 % faster on LNQ in the PDAC bench)
+GPU_CONCURRENCY=6
+SETUP_TIME=0-03:00:00
+STAGE_CPUS=8
+STAGE_MEM=32G
+STAGE_TIME=0-04:00:00
+SEG_CPUS=3
+SEG_MEM=96G                       # the PDAC run peaked at ~92 GB on 0.9 G-voxel volumes
+SEG_TIME=0-03:00:00               # one series, all models: ~2 h for the largest (215 L) on an RTX 6000.
+                                  # Short on purpose: a job that would run into a maintenance
+                                  # reservation (the Sunday power-off) does not start, and a killed
+                                  # job loses only the model it was running.
+
+MAIL_TYPE=END,FAIL
+# MAIL_USER=you@mgh.harvard.edu
