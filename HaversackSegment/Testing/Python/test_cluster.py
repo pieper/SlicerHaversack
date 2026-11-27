@@ -64,7 +64,7 @@ def staged(tmp_path):
 def test_stage_writes_what_the_module_expects(staged):
     import SimpleITK as sitk
     out, res = staged
-    assert res == {"series": 1, "failed": 0}
+    assert res == {"series": 1, "failed": 0, "held": 0}
     rows = status.series_rows(out)
     assert len(rows) == 1 and rows[0]["series_dir"].startswith("subjects/P9/20240102_A9/003_ABD_3mm_")
     sdir = out / rows[0]["series_dir"]
@@ -174,3 +174,84 @@ def test_pending_spec_compresses_ranges(tmp_path, monkeypatch):
     monkeypatch.setattr(batch, "analysis_needed", lambda st, sdir, profile: False)
     assert status.pending_spec(tmp_path, PROFILE, ["t"]) == "0-2,5,7"
     assert status.pending_spec(tmp_path, PROFILE, ["t"], limit=2) == "0-1"
+
+
+# ---- staging while the download is still running, and while segment jobs run --------------------
+
+
+def test_files_rclone_is_still_writing_are_ignored(tmp_path):
+    dicom = tmp_path / "dicom"
+    write_series(dicom / "a", 3, "ABD 3mm", 24)
+    last = sorted((dicom / "a").glob("*.dcm"))[-1]
+    last.rename(last.with_name(last.name + ".a1b2c3d4.partial"))         # rclone's in-progress name
+    out = tmp_path / "batch"
+    stage.stage(dicom, out, PROFILE, workers=1, log=lambda m: None)
+    sdir = out / status.series_rows(out)[0]["series_dir"]
+    assert batch.load_state(sdir)["staged_files"] == 23
+
+
+def test_same_count_more_bytes_is_staged_again_and_old_results_deleted(staged):
+    """An older rclone (or --inplace) writes under the final name: the count is right before the
+    file is complete, so the byte total decides."""
+    out, _ = staged
+    sdir = out / status.series_rows(out)[0]["series_dir"]
+    st = batch.load_state(sdir)
+    batch.record_model(st, "lnq:mediastinal-v1", "ok")
+    st["analysis"] = {"status": "ok"}
+    st["staged_bytes"] -= 1000
+    batch.save_state(sdir, st)
+    for name in ("lnq-mediastinal-v1.seg.nrrd", "nodes-mediastinal.seg.nrrd", "analysis.json", "stats.csv"):
+        (sdir / name).write_text("from the incomplete volume")
+    messages = []
+    stage.stage(out.parent / "dicom", out, PROFILE, workers=1, log=messages.append)
+    st = batch.load_state(sdir)
+    assert any("staging it again" in m for m in messages)
+    assert st["models"] == {} and st["analysis"] == {}
+    assert sorted(p.name for p in sdir.iterdir()) == ["ct.nrrd", "series.json"]
+    assert status.pending_spec(out, PROFILE, ["lnq:mediastinal-v1"]) == "0"
+
+
+def test_a_series_a_job_is_segmenting_is_left_for_the_next_stage(staged):
+    out, _ = staged
+    sdir = out / status.series_rows(out)[0]["series_dir"]
+    st = batch.load_state(sdir)
+    batch.record_model(st, "lnq:mediastinal-v1", "ok")
+    st["staged_files"] = 20
+    batch.save_state(sdir, st)
+    ct = (sdir / "ct.nrrd").stat().st_mtime_ns
+    res = stage.stage(out.parent / "dicom", out, PROFILE, workers=1, log=lambda m: None, holder=lambda s: "991")
+    st = batch.load_state(sdir)
+    assert res["held"] == 1 and (sdir / "ct.nrrd").stat().st_mtime_ns == ct
+    assert st["staged_files"] == 20 and st["models"]["lnq:mediastinal-v1"]["status"] == "ok"
+    assert len(status.series_rows(out)) == 1                              # still listed
+    stage.stage(out.parent / "dicom", out, PROFILE, workers=1, log=lambda m: None, holder=lambda s: None)
+    st = batch.load_state(sdir)
+    assert st["staged_files"] == 24 and st["models"] == {}
+
+
+def test_manifest_rows_keep_their_numbers_when_series_arrive(staged):
+    """An array submitted earlier still finds its series after a later stage run."""
+    out, _ = staged
+    first = status.series_rows(out)[0]["series_dir"]
+    write_series(out.parent / "dicom" / "d", 2, "CHEST 2mm", 24)          # sorts before series 3
+    stage.stage(out.parent / "dicom", out, PROFILE, workers=1, log=lambda m: None)
+    rows = {r["index"]: r["series_dir"] for r in status.series_rows(out)}
+    assert rows[0] == first and "002_CHEST_2mm_" in rows[1]
+    assert segment.series_row(out, 0)["series_dir"] == first
+
+
+def test_a_result_from_a_volume_staged_again_meanwhile_is_not_recorded(staged, monkeypatch):
+    import shutil
+    out, _ = staged
+    sdir = out / status.series_rows(out)[0]["series_dir"]
+
+    def run_model(haversack, ct, task, out_file, device, folds=None):
+        shutil.copy(ct, sdir / "new.nrrd")
+        os.replace(sdir / "new.nrrd", ct)                                 # stage.py, mid-run
+        Path(out_file).write_text("seg")
+        return True, {"event": "done"}, ""
+    monkeypatch.setattr(segment, "run_model", run_model)
+    monkeypatch.setattr(segment, "gpu_name", lambda: "")
+    segment.segment_series(out, 0, PROFILE, ["lnq:mediastinal-v1", "ts.v3:total"], device="cpu")
+    assert batch.load_state(sdir)["models"] == {}
+    assert not (sdir / ".segment.lock").exists()

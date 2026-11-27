@@ -55,6 +55,18 @@ $R push --remote dropbox:LNQ-CLL-results    # results to Dropbox (logs left out)
 - `segment` submits only series with models still to run, and runs only those models.
 - `segment --retry-failed` also retries the models that failed.
 
+**Staging before the download has finished is fine.** Run `stage` again once it has, then
+`segment`:
+- Files rclone is still writing (`*.partial`) are ignored.
+- A series whose files changed since it was staged (file count or total bytes) is staged again.
+  Everything computed from its incomplete volume is deleted, and `segment` runs it again.
+- A series a segment job is working on at that moment is left alone. That `stage` run says so;
+  run `stage` again after the job ends.
+  - If a series changes under a running task anyway, the task records nothing from the old volume.
+- Manifest rows keep their numbers, and new series get new rows at the end. An array submitted
+  earlier still runs the series it was submitted for.
+- `segment` refuses to submit while a `stage` job is queued or running.
+
 ## Interruptions (the Sunday power-off)
 
 **What a kill costs.** A series' models are recorded one by one in its `series.json`. A job killed

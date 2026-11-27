@@ -14,6 +14,10 @@ Interruptions are cheap: a model is recorded only when it has finished, so a job
 time limit, or by the power going off) loses only the model it was running; submitting the array
 again redoes just that.
 
+A result is recorded only if ``ct.nrrd`` is still the file the model read: if ``stage.py`` staged
+the series again meanwhile (its download was still running), the task stops and records nothing,
+and the next ``segment`` runs the new volume.
+
 When the models are done, ``analyze.py`` runs in-process (nodes, their neighbours, organ/node
 overlap, organ-model agreement). Segment Statistics and the tracking need Slicer and run on the
 workstation.
@@ -93,6 +97,25 @@ def slurm_job_alive(job_id) -> bool:
         return False
 
 
+def lock_holder(sdir):
+    """The Slurm job segmenting a series right now, or None (no lock, or its job has ended)."""
+    try:
+        held = json.loads((Path(sdir) / ".segment.lock").read_text())
+    except (OSError, ValueError):
+        return None
+    job = held.get("job")
+    return job if job != os.environ.get("SLURM_JOB_ID", "local") and slurm_job_alive(job) else None
+
+
+def ct_identity(sdir):
+    """What identifies the ``ct.nrrd`` a task started from (None once it is gone)."""
+    try:
+        st = (Path(sdir) / "ct.nrrd").stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def take_lock(sdir) -> bool:
     """Claim a series for this task: two arrays (say one on rtx6000, one on dgx-a100) must not
     segment the same series at once. A lock whose job is no longer in the queue - killed by its
@@ -137,12 +160,25 @@ def _segment(out, index, row, sdir, state, profile, tasks, device, retry_failed,
     timing.parent.mkdir(parents=True, exist_ok=True)
     gpu, host = gpu_name(), socket.gethostname()
     models = batch.models_by_task(profile)
+    ct = ct_identity(sdir)
+
+    def restaged():
+        if ct_identity(sdir) == ct:
+            return False
+        print("== ct.nrrd was staged again while this task ran (its download was still going): "
+              "nothing more recorded here; the next run.sh segment runs the new volume", flush=True)
+        return True
+
     for task in pending:
+        if restaged():
+            return 0
         t0 = time.time()
         ok, done, error = run_model(haversack, sdir / "ct.nrrd", task, sdir / batch.task_file(task), device,
                                     (models.get(task) or {}).get("folds"))
         seconds = time.time() - t0
-        state = batch.load_state(sdir)                    # re-read: nothing else writes it meanwhile
+        if restaged():
+            return 0
+        state = batch.load_state(sdir)
         if ok:
             batch.record_model(state, task, "ok", done=done, seconds=seconds)
         else:
@@ -156,7 +192,7 @@ def _segment(out, index, row, sdir, state, profile, tasks, device, retry_failed,
                                 "when": batch.now_iso()}) + "\n")
         print(f"== {task}: {'ok' if ok else 'FAILED'} in {seconds:.0f} s" + ("" if ok else f": {error}"), flush=True)
     state = batch.load_state(sdir)
-    if batch.analysis_needed(state, sdir, profile):
+    if not restaged() and batch.analysis_needed(state, sdir, profile):
         t0 = time.time()
         try:
             a = analyze.analyze_series(sdir, profile)
@@ -166,6 +202,8 @@ def _segment(out, index, row, sdir, state, profile, tasks, device, retry_failed,
         except Exception as exc:
             state["analysis"] = {"status": "failed", "when": batch.now_iso(), "message": str(exc)}
             print(f"== analysis FAILED: {exc}", flush=True)
+        if restaged():
+            return 0
         batch.save_state(sdir, state)
     failed = [t for t in tasks if (state["models"].get(t) or {}).get("status") == "failed"]
     return 1 if failed and len(failed) == len(pending) and pending else 0

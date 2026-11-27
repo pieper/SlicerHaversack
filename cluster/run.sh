@@ -87,6 +87,11 @@ cmd_segment() {
     esac
   done
   [ -f "$OUT/manifest/series.tsv" ] || { echo "nothing staged yet: run.sh stage" >&2; exit 2; }
+  if command -v squeue >/dev/null && [ -n "$(squeue -h -u "$USER" -n cll-stage 2>/dev/null)" ]; then
+    echo "a stage job is still queued or running (squeue -n cll-stage): submit segment once it has finished," >&2
+    echo "so the array is built from the new manifest" >&2
+    exit 2
+  fi
   spec=$(py "$HERE/status.py" --out "$OUT" --tasks "${TASKS:-}" --pending $retry --limit "$limit")
   [ -n "$spec" ] || { echo "every series is done (run.sh status)"; return; }
   export RETRY_FAILED=${retry:+1}
