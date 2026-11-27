@@ -16,21 +16,27 @@ The data holds PHI. It stays on `/vast/lnq/LNQ-CLL` and moves only through Dropb
 
 ```
 /vast/lnq/LNQ-CLL/
-  Data/               the DICOM, rclone'd from Dropbox (any folder structure)
-  SlicerHaversack/    this checkout: the jobs are in SlicerHaversack/cluster/
-  scripts/            cluster.conf, and run.sh -> ../SlicerHaversack/cluster/run.sh
-  results/            the batch: subjects/<patient>/<study>/<series>/, manifest/, logs/
-  haversack/          haversack's Python environment, model weights, caches (setup)
+  Data/                 the DICOM, rclone'd from Dropbox (any folder structure)
+  scripts/
+    SlicerHaversack/    this checkout: the jobs are in SlicerHaversack/cluster/
+    cluster.conf
+    run.sh -> SlicerHaversack/cluster/run.sh
+  results/              the batch: subjects/<patient>/<study>/<series>/, manifest/, logs/
+  haversack/            haversack's Python environment, the model weights (weights/), caches
 ```
+
+Nothing goes to the home directory: the jobs run with `HOME` (and every cache variable torch,
+triton, nnU-Net, uv and haversack read) pointing into `haversack/`, and setup ends by listing
+the weights' size and anything model-related it finds in the real home.
 
 ## The runs
 
 ```sh
 cd /vast/lnq/LNQ-CLL
-git clone -b lnq-cll-batch https://github.com/pieper/SlicerHaversack.git
 mkdir -p scripts results
-cp SlicerHaversack/cluster/cluster.conf.example scripts/cluster.conf
-ln -s ../SlicerHaversack/cluster/run.sh scripts/run.sh
+git clone -b lnq-cll-batch https://github.com/pieper/SlicerHaversack.git scripts/SlicerHaversack
+cp scripts/SlicerHaversack/cluster/cluster.conf.example scripts/cluster.conf
+ln -s SlicerHaversack/cluster/run.sh scripts/run.sh
 R=/vast/lnq/LNQ-CLL/scripts/run.sh      # finds scripts/cluster.conf next to itself
 
 $R setup                 # haversack env + every model's weights (basic, ~1 h; can run during the pull)

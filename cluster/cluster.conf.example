@@ -1,14 +1,17 @@
 # cluster.conf - the LNQ-CLL batch on the Martinos MLSC cluster.
 #
-# Copy to <top>/scripts/cluster.conf; run.sh finds it there when called as
-# <top>/scripts/run.sh (a link to SlicerHaversack/cluster/run.sh), or pass --conf.
+# Copy to <top>/scripts/cluster.conf; run.sh finds it there (next to the scripts/run.sh link, or
+# beside the checkout), or pass --conf.
 #
 #   /vast/lnq/LNQ-CLL/
-#     Data/               the DICOM, rclone'd from Dropbox
-#     SlicerHaversack/    this checkout (the jobs are in SlicerHaversack/cluster/)
-#     scripts/            cluster.conf, run.sh -> ../SlicerHaversack/cluster/run.sh
-#     results/            the batch: one folder per series, manifest/, logs/
-#     haversack/          haversack's Python environment, model weights, caches
+#     Data/                 the DICOM, rclone'd from Dropbox
+#     scripts/
+#       SlicerHaversack/    this checkout (the jobs are in SlicerHaversack/cluster/)
+#       cluster.conf
+#       run.sh -> SlicerHaversack/cluster/run.sh
+#     results/              the batch: one folder per series, manifest/, logs/
+#     haversack/            haversack's Python environment, model weights (weights/), caches, and
+#                           the HOME the jobs run with - nothing goes to the real home directory
 #
 # Etiquette (https://it.martinos.org/mlsc-etiquette/): explicit --mem/--time, CPU work on basic,
 # ~3 CPUs per GPU, and keep GPU_CONCURRENCY down when `showpending` says the queue is busy.

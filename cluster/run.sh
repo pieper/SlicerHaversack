@@ -14,8 +14,8 @@
 #
 # Everything heavy is a job; only sbatch/squeue and a read of the series' state run here.
 set -euo pipefail
-# run.sh may be a link (e.g. <top>/scripts/run.sh -> ../SlicerHaversack/cluster/run.sh): the jobs
-# live next to the real file, the conf next to the link
+# run.sh may be a link (<top>/scripts/run.sh -> SlicerHaversack/cluster/run.sh): the jobs live next
+# to the real file; cluster.conf is found next to the link, or beside the checkout
 SELF="${BASH_SOURCE[0]}"
 CALLED_FROM="$(cd "$(dirname "$SELF")" && pwd)"
 while [ -L "$SELF" ]; do
@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
 done
 CMD="${1:-}"; shift || true
 [ -n "$CMD" ] || { sed -n '2,/^set -e/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
-for candidate in "$CONF" "$PWD/cluster.conf" "$CALLED_FROM/cluster.conf" "$REPO/../scripts/cluster.conf" "$HERE/cluster.conf"; do
+for candidate in "$CONF" "$PWD/cluster.conf" "$CALLED_FROM/cluster.conf" "$(dirname "$REPO")/cluster.conf" "$HERE/cluster.conf"; do
   if [ -n "$candidate" ] && [ -f "$candidate" ]; then CONF="$candidate"; break; fi
 done
 [ -f "${CONF:-}" ] || { echo "no cluster.conf found (copy cluster.conf.example; pass --conf)" >&2; exit 2; }
