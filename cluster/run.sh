@@ -10,7 +10,7 @@
 #                           with several partitions each task starts on whichever has a GPU free
 #   status                  per-model progress, failures, GPU-hours left and the ETA
 #   push --remote R         copy the batch folder to an rclone remote (e.g. dropbox:LNQ-CLL-batch), as a job
-#   log                     follow the newest job log
+#   log [JOBID]             follow the log of the job submitted last (or JOBID), waiting while it is queued
 #
 # Everything heavy is a job; only sbatch/squeue and a read of the series' state run here.
 set -euo pipefail
@@ -59,6 +59,10 @@ submit() {  # submit <sbatch flags...> -- script ; echoes the job id
   sbatch --parsable "${common[@]}" "${flags[@]}" "$script" | cut -d';' -f1
 }
 
+remember() {  # remember <job id> <its log, or a glob for an array's logs>: what `run.sh log` follows
+  [ "$1" = DRY ] || printf '%s\t%s\n' "$1" "$2" > "$OUT/logs/.last"
+}
+
 py() {  # the environment's python once setup has run, else whatever python3 there is
   if [ -x "$ENV/bin/python" ]; then "$ENV/bin/python" "$@"; else python3 "$@"; fi
 }
@@ -66,12 +70,14 @@ py() {  # the environment's python once setup has run, else whatever python3 the
 cmd_setup() {
   jid=$(submit -p "$CPU_PARTITION" --cpus-per-task 4 --mem 16G --time "$SETUP_TIME" --job-name cll-setup \
         --output "$OUT/logs/setup-%j.out" -- "$HERE/setup.sbatch")
+  remember "$jid" "$OUT/logs/setup-$jid.out"
   echo "setup job $jid -> $OUT/logs/setup-$jid.out  (run.sh log)"
 }
 
 cmd_stage() {
   jid=$(submit -p "$CPU_PARTITION" --cpus-per-task "$STAGE_CPUS" --mem "$STAGE_MEM" --time "$STAGE_TIME" \
         --job-name cll-stage --output "$OUT/logs/stage-%j.out" -- "$HERE/stage.sbatch")
+  remember "$jid" "$OUT/logs/stage-$jid.out"
   echo "stage job $jid -> $OUT/logs/stage-$jid.out  (run.sh log)"
 }
 
@@ -97,7 +103,8 @@ cmd_segment() {
   export RETRY_FAILED=${retry:+1}
   jid=$(submit -p "$part" --gpus=1 --cpus-per-task "$SEG_CPUS" --mem "$SEG_MEM" --time "$SEG_TIME" \
         --array "${spec}%${k}" --job-name cll-seg --output "$OUT/logs/seg-%A_%a.out" -- "$HERE/segment.sbatch")
-  echo "segment array $jid on $part, at most $k at a time: rows $spec  (run.sh status)"
+  remember "$jid" "$OUT/logs/seg-${jid}_*.out"
+  echo "segment array $jid on $part, at most $k at a time: rows $spec  (run.sh status; run.sh log)"
 }
 
 cmd_status() {
@@ -120,13 +127,31 @@ cmd_push() {
         --wrap "rclone copy '$OUT' '$remote' --exclude 'logs/**' --exclude '*.partial*' --transfers 8 --checkers 16 \
                 --dropbox-chunk-size 128M --check-first --retries 5 --low-level-retries 20 \
                 --stats 30s --stats-one-line-date --stats-log-level NOTICE")
+  remember "$jid" "$OUT/logs/push-$jid.out"
   echo "push job $jid -> $OUT/logs/push-$jid.out  (run.sh log)"
 }
 
-cmd_log() {
-  f=$(ls -t "$OUT"/logs/*.out 2>/dev/null | head -1)
-  [ -n "$f" ] || { echo "no logs yet" >&2; exit 1; }
-  echo "== $f"; tail -n 40 -f "$f"
+cmd_log() {  # the job submitted last (or the one named), waiting while it is still in the queue
+  local jid pattern f state last=""
+  if [ -n "${1:-}" ]; then
+    jid="$1"; pattern="$OUT/logs/*-${jid}.out $OUT/logs/*-${jid}_*.out"
+  elif [ -f "$OUT/logs/.last" ]; then
+    IFS=$'\t' read -r jid pattern < "$OUT/logs/.last"
+  else
+    f=$(ls -t "$OUT"/logs/*.out 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "no logs yet" >&2; exit 1; }
+    echo "== $f"; exec tail -n 40 -f "$f"
+  fi
+  while :; do
+    # shellcheck disable=SC2086
+    f=$(ls -t $pattern 2>/dev/null | head -1 || true)
+    [ -n "$f" ] && break
+    state=$(squeue -h -j "$jid" -o '%T %R' 2>/dev/null | head -1 || true)
+    [ -n "$state" ] || { echo "job $jid is not in the queue and wrote no log ($pattern)" >&2; exit 1; }
+    [ "$state" = "$last" ] || echo "$(ts) job $jid: $state - waiting for it to start (Ctrl-C to stop waiting)"
+    last="$state"; sleep 10
+  done
+  echo "== $f"; exec tail -n 40 -f "$f"
 }
 
 case "$CMD" in
