@@ -1,6 +1,6 @@
 """Segment one staged series with every model it still needs, then analyze it: one Slurm array task.
 
-    python segment.py --out /vast/lnq/lnq-cll/batch --index $SLURM_ARRAY_TASK_ID
+    python segment.py --out /vast/lnq/LNQ-CLL/results --index $SLURM_ARRAY_TASK_ID
 
 ``--index`` is a row of ``manifest/series.tsv`` (``stage.py``). For each of the profile's models
 that is not yet done on the series (``batch.pending_models``) it runs

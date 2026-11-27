@@ -1,18 +1,25 @@
 # cluster.conf - the LNQ-CLL batch on the Martinos MLSC cluster.
 #
-# Copy to $ROOT/cluster.conf (default /vast/lnq/lnq-cll/cluster.conf), edit, and run.sh finds it
-# (or pass --conf). Sourced by run.sh, which turns these into sbatch flags.
+# Copy to <top>/scripts/cluster.conf; run.sh finds it there when called as
+# <top>/scripts/run.sh (a link to SlicerHaversack/cluster/run.sh), or pass --conf.
+#
+#   /vast/lnq/LNQ-CLL/
+#     Data/               the DICOM, rclone'd from Dropbox
+#     SlicerHaversack/    this checkout (the jobs are in SlicerHaversack/cluster/)
+#     scripts/            cluster.conf, run.sh -> ../SlicerHaversack/cluster/run.sh
+#     results/            the batch: one folder per series, manifest/, logs/
+#     haversack/          haversack's Python environment, model weights, caches
 #
 # Etiquette (https://it.martinos.org/mlsc-etiquette/): explicit --mem/--time, CPU work on basic,
-# GPU arrays at most GPU_CONCURRENCY at a time (6-8, less when `showpending` says the queue is busy),
-# ~3 CPUs per GPU.
+# ~3 CPUs per GPU, and keep GPU_CONCURRENCY down when `showpending` says the queue is busy.
 
 ACCOUNT=lnqmlsc
 
 # ---- paths (the data holds PHI: it stays on /vast, and goes back to the workstation via Dropbox)
-ROOT=/vast/lnq/lnq-cll
-DICOM=$ROOT/dicom                 # rclone'd from Dropbox
-OUT=$ROOT/batch                   # the batch folder: one folder per series, summaries, logs
+TOP=/vast/lnq/LNQ-CLL
+DICOM=$TOP/Data                   # the DICOM files, any folder structure below
+OUT=$TOP/results                  # the batch folder
+ROOT=$TOP/haversack               # uv and its managed Python (bin/, python/)
 ENV=$ROOT/env                     # haversack's environment (setup)
 WEIGHTS=$ROOT/weights             # every model's weights (TOTALSEG_WEIGHTS_PATH)
 CACHE=$ROOT/cache                 # uv, haversack and other caches - never the home quota
@@ -25,9 +32,11 @@ TASKS=""                          # empty: the profile's default models (4 LNQ +
 
 # ---- partitions and resources
 CPU_PARTITION=basic
-GPU_PARTITION=rtx6000             # rtx6000 = Quadro RTX 6000 24 GB; rtx8000 = RTX A6000 48 GB;
-                                  # dgx-a100 = A100 40 GB (the A100 was ~20 % faster on LNQ in the PDAC bench)
-GPU_CONCURRENCY=6
+# Each series' task starts on whichever of these has a GPU free first:
+#   rtx6000 = Quadro RTX 6000 24 GB; dgx-a100 = A100 40 GB (~20 % faster on the LNQ models in the
+#   PDAC bench); rtx8000 = RTX A6000 48 GB could be added too (slower than both in that bench)
+GPU_PARTITION=rtx6000,dgx-a100
+GPU_CONCURRENCY=10                # total across the partitions; 6-8 when the queue is busy
 SETUP_TIME=0-03:00:00
 STAGE_CPUS=8
 STAGE_MEM=32G

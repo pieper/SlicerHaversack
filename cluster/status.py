@@ -1,6 +1,6 @@
 """Where the cluster batch stands, and when it will finish.
 
-    python status.py --out /vast/lnq/lnq-cll/batch [--running N] [--concurrency 6]
+    python status.py --out /vast/lnq/LNQ-CLL/results [--running N] [--concurrency 6]
 
 Per model: series done / failed / still to run, and the measured cost (seconds = a + b x litres,
 fitted to that model's own runs in ``manifest/timing``; until a model has run, a prior from the

@@ -1,7 +1,7 @@
 """Stage a folder of DICOM files for the batch, without Slicer: one folder per series, as the
 Haversack Segment module's Batch tab lays them out.
 
-    python stage.py --dicom /vast/lnq/lnq-cll/dicom --out /vast/lnq/lnq-cll/batch [--workers 4]
+    python stage.py --dicom /vast/lnq/LNQ-CLL/Data --out /vast/lnq/LNQ-CLL/results [--workers 4]
 
 1. Reads every file's header (pydicom, no pixels) and groups them by series.
 2. Applies the batch's series rule (``batch.classify_series``: axial CT only; localizers,

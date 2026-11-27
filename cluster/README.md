@@ -10,22 +10,36 @@ that need Slicer on the results, in the **Batch** tab:
 Without haversack installed, the Batch tab skips segmentation and runs its scripts with Slicer's
 own Python.
 
-The data holds PHI. It stays on `/vast/lnq/lnq-cll` and moves only through Dropbox.
+The data holds PHI. It stays on `/vast/lnq/LNQ-CLL` and moves only through Dropbox.
+
+## Layout
+
+```
+/vast/lnq/LNQ-CLL/
+  Data/               the DICOM, rclone'd from Dropbox (any folder structure)
+  SlicerHaversack/    this checkout: the jobs are in SlicerHaversack/cluster/
+  scripts/            cluster.conf, and run.sh -> ../SlicerHaversack/cluster/run.sh
+  results/            the batch: subjects/<patient>/<study>/<series>/, manifest/, logs/
+  haversack/          haversack's Python environment, model weights, caches (setup)
+```
 
 ## The runs
 
 ```sh
-cd /vast/lnq/lnq-cll
-cp ~/SlicerHaversack/cluster/cluster.conf.example cluster.conf      # check the paths
-R=~/SlicerHaversack/cluster/run.sh
+cd /vast/lnq/LNQ-CLL
+git clone -b lnq-cll-batch https://github.com/pieper/SlicerHaversack.git
+mkdir -p scripts results
+cp SlicerHaversack/cluster/cluster.conf.example scripts/cluster.conf
+ln -s ../SlicerHaversack/cluster/run.sh scripts/run.sh
+R=/vast/lnq/LNQ-CLL/scripts/run.sh      # finds scripts/cluster.conf next to itself
 
 $R setup                 # haversack env + every model's weights (basic, ~1 h; can run during the pull)
-$R stage                 # DICOM -> one folder per eligible series + manifest/series.tsv (basic)
+$R stage                 # Data/ -> one folder per eligible series + manifest/series.tsv (basic)
 $R segment --limit 2     # a first look: two series, all models; then
 $R status                #   per-model cost now measured, GPU-hours left, ETA
-$R segment               # everything still to do (one GPU task per series, at most GPU_CONCURRENCY)
+$R segment               # everything still to do (one GPU task per series, on rtx6000 or dgx-a100)
 $R status                # again whenever you like
-$R push --remote dropbox:LNQ-CLL-batch      # results to Dropbox (logs left out)
+$R push --remote dropbox:LNQ-CLL-results    # results to Dropbox (logs left out)
 ```
 
 `$R log` follows the newest job log. The pull from Dropbox, as a job, is in the next section.
@@ -48,16 +62,18 @@ reservation, so with short jobs the cluster stays busy until close to the outage
 failures). Locks left by killed jobs are taken over: each series' lock names the Slurm job
 holding it, and a task skips a series only while that job is still in `squeue`.
 
-**Using more GPUs.** You can add a second array on another partition,
-`$R segment --partition dgx-a100 --concurrency 4`; the locks keep two tasks off one series.
+**GPUs.** `GPU_PARTITION=rtx6000,dgx-a100` submits each series' task to both partitions, and it
+starts on whichever has a GPU free first; `GPU_CONCURRENCY` (10) caps them together. Use
+`--concurrency K` to change the cap for one submission. A second array over the same rows, on
+any partition, is safe: the locks keep two tasks off one series.
 
 ## Getting the data in
 
 ```sh
-mkdir -p /vast/lnq/lnq-cll/{dicom,logs}
+mkdir -p /vast/lnq/LNQ-CLL/results/logs
 sbatch -A lnqmlsc -p basic --job-name cll-pull --time 0-08:00:00 --mem 4G --cpus-per-task 2 \
-  --output /vast/lnq/lnq-cll/logs/pull-%j.out \
-  --wrap "rclone copy 'dropbox:<CLL folder>' /vast/lnq/lnq-cll/dicom --check-first --transfers 8 \
+  --output /vast/lnq/LNQ-CLL/results/logs/pull-%j.out \
+  --wrap "rclone copy 'dropbox:<CLL folder>' /vast/lnq/LNQ-CLL/Data --check-first --transfers 8 \
           --checkers 16 --skip-links --exclude .DS_Store --exclude '._*' --retries 5 --low-level-retries 20 \
           --stats 30s --stats-one-line-date --stats-log-level NOTICE"
 ```

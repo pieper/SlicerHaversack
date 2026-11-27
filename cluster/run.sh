@@ -5,15 +5,25 @@
 #
 #   setup                   haversack's environment + every model's weights (basic partition, ~1 h)
 #   stage                   DICOM -> ct.nrrd + series.json per eligible series, manifest/series.tsv (basic)
-#   segment [--limit N] [--partition P] [--concurrency K] [--retry-failed]
-#                           GPU array, one series per task, only series with models still to run
+#   segment [--limit N] [--partition P[,P2]] [--concurrency K] [--retry-failed]
+#                           GPU array, one series per task, only series with models still to run;
+#                           with several partitions each task starts on whichever has a GPU free
 #   status                  per-model progress, failures, GPU-hours left and the ETA
 #   push --remote R         copy the batch folder to an rclone remote (e.g. dropbox:LNQ-CLL-batch), as a job
 #   log                     follow the newest job log
 #
 # Everything heavy is a job; only sbatch/squeue and a read of the series' state run here.
 set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# run.sh may be a link (e.g. <top>/scripts/run.sh -> ../SlicerHaversack/cluster/run.sh): the jobs
+# live next to the real file, the conf next to the link
+SELF="${BASH_SOURCE[0]}"
+CALLED_FROM="$(cd "$(dirname "$SELF")" && pwd)"
+while [ -L "$SELF" ]; do
+  d="$(cd "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$d/$SELF";; esac
+done
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 DRY_RUN=0
 CONF="${CLUSTER_CONF:-}"
@@ -27,7 +37,7 @@ while [ $# -gt 0 ]; do
 done
 CMD="${1:-}"; shift || true
 [ -n "$CMD" ] || { sed -n '2,/^set -e/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
-for candidate in "$CONF" "$PWD/cluster.conf" /vast/lnq/lnq-cll/cluster.conf "$HERE/cluster.conf"; do
+for candidate in "$CONF" "$PWD/cluster.conf" "$CALLED_FROM/cluster.conf" "$REPO/../scripts/cluster.conf" "$HERE/cluster.conf"; do
   if [ -n "$candidate" ] && [ -f "$candidate" ]; then CONF="$candidate"; break; fi
 done
 [ -f "${CONF:-}" ] || { echo "no cluster.conf found (copy cluster.conf.example; pass --conf)" >&2; exit 2; }
