@@ -309,8 +309,16 @@ class BatchRun:
         env = self.widget.logic.env
         if env.python.exists():
             return str(env.python), True
-        name = "PythonSlicer.exe" if sys.platform == "win32" else "PythonSlicer"
-        return str(Path(slicer.app.slicerHome) / "bin" / name), False
+        # python-real itself, in Slicer's own environment (PYTHONHOME and the rest, which the
+        # launcher that started Slicer set): the PythonSlicer launcher refuses to start it in a
+        # quarantined macOS bundle, and macOS's App Management protection can keep the user from
+        # clearing the flag
+        bin_dir = Path(slicer.app.slicerHome) / "bin"
+        names = ("python-real.exe", "PythonSlicer.exe") if sys.platform == "win32" else ("python-real", "PythonSlicer")
+        for name in names:
+            if (bin_dir / name).exists():
+                return str(bin_dir / name), False
+        return str(bin_dir / names[-1]), False
 
     def start(self):
         self.out.mkdir(parents=True, exist_ok=True)

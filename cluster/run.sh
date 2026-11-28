@@ -9,7 +9,7 @@
 #                           GPU array, one series per task, only series with models still to run;
 #                           with several partitions each task starts on whichever has a GPU free
 #   status                  per-model progress, failures, GPU-hours left and the ETA
-#   push --remote R         copy the batch folder to an rclone remote (e.g. dropbox:LNQ-CLL-batch), as a job
+#   push --remote R         copy the batch folder to an rclone remote (e.g. dropbox:LNQ-CLL/results), as a job
 #   log [JOBID]             follow the log of the job submitted last (or JOBID), waiting while it is queued
 #
 # Everything heavy is a job; only sbatch/squeue and a read of the series' state run here.
@@ -119,7 +119,7 @@ cmd_status() {
 cmd_push() {
   local remote=""
   while [ $# -gt 0 ]; do case "$1" in --remote) remote="$2"; shift 2;; *) echo "push: unknown option $1" >&2; exit 2;; esac; done
-  [ -n "$remote" ] || { echo "push: --remote R required (e.g. dropbox:LNQ-CLL-batch)" >&2; exit 2; }
+  [ -n "$remote" ] || { echo "push: --remote R required (e.g. dropbox:LNQ-CLL/results)" >&2; exit 2; }
   echo "$(ts) sbatch push $OUT -> $remote" >&2
   [ "$DRY_RUN" = 1 ] && return
   jid=$(sbatch --parsable "${common[@]}" -p "$CPU_PARTITION" --cpus-per-task 2 --mem 4G --time 0-08:00:00 \

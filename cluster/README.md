@@ -45,8 +45,14 @@ $R segment --limit 2     # a first look: two series, all models; then
 $R status                #   per-model cost now measured, GPU-hours left, ETA
 $R segment               # everything still to do (one GPU task per series, on rtx6000 or dgx-a100)
 $R status                # again whenever you like
-$R push --remote dropbox:LNQ-CLL-results    # results to Dropbox (logs left out)
+$R push --remote dropbox:LNQ-CLL/results    # results to Dropbox, beside Data/ (logs left out)
 ```
+
+Dropbox mirrors this layout: `LNQ-CLL/Data` (the DICOM) and `LNQ-CLL/results`. On the
+workstation, pull with `rclone copy dropbox:LNQ-CLL/results <top>/results`. Always use `copy`,
+never `sync`: the workstation adds its own files there (`stats.json`, `stats.csv`, `nodes.csv`,
+`tracking/`, the dashboard). `sync` aimed at the top folder instead of `Data/` or `results/`
+deletes everything the Dropbox copy lacks: the checkout, the environment, the weights.
 
 `$R log` follows the newest job log. The pull from Dropbox, as a job, is in the next section.
 
