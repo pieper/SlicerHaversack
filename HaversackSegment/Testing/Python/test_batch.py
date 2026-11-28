@@ -3,6 +3,7 @@
 Standard library only:  python -m pytest HaversackSegment/Testing/Python/test_batch.py
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -209,3 +210,47 @@ class TestSummaries:
         p = tmp_path / "c.csv"
         p.write_text("Patient,SPD\n1,2\n")
         assert batch.read_clinical(p)[1]
+
+
+def test_results_back_through_dropbox_are_not_stale(tmp_path):
+    """Dropbox keeps modification times to the second: an analysis done on the cluster must still
+    count as current on the workstation after the round trip; a real change must not."""
+    sdir = tmp_path / "s"
+    sdir.mkdir()
+    f = sdir / batch.task_file("lnq:mediastinal-v1")
+    f.write_bytes(b"x" * 100)
+    os.utime(f, ns=(1_764_300_000_123_456_789, 1_764_300_000_123_456_789))
+    sig = batch.file_signature([f])
+    (sdir / "analysis.json").write_text("{}")
+    state = {"analysis": {"status": "ok", "inputs": json.loads(json.dumps(sig))}}
+    profile = batch.load_profile()
+    os.utime(f, ns=(1_764_300_000_000_000_000, 1_764_300_000_000_000_000))   # truncated to the second
+    assert not batch.analysis_needed(state, sdir, profile)
+    f.write_bytes(b"y" * 101)                                                # new content
+    assert batch.analysis_needed(state, sdir, profile)
+    assert batch.same_files(sig, sig) and not batch.same_files(sig, {}) and not batch.same_files(None, sig)
+
+
+def test_a_later_pull_keeps_the_workstations_measurements(tmp_path):
+    """The cluster's series.json replaces the workstation's on every pull: the Segment Statistics
+    record survives in stats.json, and only new model results make a series need measuring again."""
+    sdir = tmp_path / "s"
+    sdir.mkdir()
+    profile = batch.load_profile()
+    task = "lnq:mediastinal-v1"
+    (sdir / batch.task_file(task)).write_bytes(b"x" * 100)
+    (sdir / "ct.nrrd").write_bytes(b"c" * 100)
+    cluster = {"eligible": True, "models": {task: {"status": "ok"}}, "analysis": {}, "stats": {}}
+    state = json.loads(json.dumps(cluster))
+    (sdir / "stats.csv").write_text("x\n")
+    batch.record_stats(sdir, state, {"status": "ok",
+                                     "inputs": batch.file_signature(batch.stats_inputs(sdir, profile))})
+    assert not batch.stats_needed(state, sdir, profile)
+    batch.save_state(sdir, cluster)                                         # the pull
+    assert not batch.stats_needed(batch.load_state(sdir), sdir, profile)
+    assert batch.series_status(batch.load_state(sdir), sdir, [task]) == "done"
+    retried = "lnq:axillary-v1"                                             # a retry's result arrives
+    (sdir / batch.task_file(retried)).write_bytes(b"y" * 50)
+    cluster["models"][retried] = {"status": "ok"}
+    batch.save_state(sdir, cluster)
+    assert batch.stats_needed(batch.load_state(sdir), sdir, profile)

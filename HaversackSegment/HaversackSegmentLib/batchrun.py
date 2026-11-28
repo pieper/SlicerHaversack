@@ -495,13 +495,12 @@ class BatchRun:
                 if self._volume is None and (sdir / "ct.nrrd").is_file():
                     self._volume = slicer.util.loadVolume(str(sdir / "ct.nrrd"))
                 rows, nodes = measure_series(sdir, state, self.profile, self._volume)
-                state["stats"] = {"status": "ok", "when": batch.now_iso(), "rows": len(rows), "nodes": len(nodes),
-                                  "inputs": batch.file_signature(batch.stats_inputs(sdir, self.profile))}
-                batch.save_state(sdir, state)
+                batch.record_stats(sdir, state, {
+                    "status": "ok", "when": batch.now_iso(), "rows": len(rows), "nodes": len(nodes),
+                    "inputs": batch.file_signature(batch.stats_inputs(sdir, self.profile))})
         except Exception as exc:
             logging.exception("batch: measure")
-            state["stats"] = {"status": "failed", "when": batch.now_iso(), "message": str(exc)}
-            batch.save_state(sdir, state)
+            batch.record_stats(sdir, state, {"status": "failed", "when": batch.now_iso(), "message": str(exc)})
             self.widget._log(f"  Segment Statistics failed: {exc}")
         self._clearScene()
         self.touched.add(rec.get("patient_id"))

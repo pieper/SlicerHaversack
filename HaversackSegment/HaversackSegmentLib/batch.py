@@ -273,6 +273,19 @@ def read_json(path, default=None):
         return default
 
 
+def same_files(a, b, seconds=2.0) -> bool:
+    """Whether two ``file_signature``s describe the same files: the same names and sizes, and times
+    within ``seconds``. Results computed on the cluster come back through Dropbox, which keeps
+    modification times only to the second; that alone must not make them look stale."""
+    if not isinstance(a, dict) or not isinstance(b, dict) or set(a) != set(b):
+        return False
+    for name, (size_a, ns_a) in a.items():
+        size_b, ns_b = b[name]
+        if size_a != size_b or abs(ns_a - ns_b) > seconds * 1e9:
+            return False
+    return True
+
+
 def file_signature(paths) -> dict:
     """``{name: [size, mtime_ns]}`` of the files that exist: what a result was computed from."""
     sig = {}
@@ -358,7 +371,8 @@ def analysis_needed(state, sdir, profile) -> bool:
     if not any(name in sig for name in (task_file(m["task"]) for m in node_models(profile))):
         return False                                   # no lymph-node output yet
     a = state.get("analysis") or {}
-    return a.get("status") != "ok" or a.get("inputs") != sig or not (Path(sdir) / "analysis.json").is_file()
+    return (a.get("status") != "ok" or not same_files(a.get("inputs"), sig)
+            or not (Path(sdir) / "analysis.json").is_file())
 
 
 def stats_inputs(sdir, profile) -> list:
@@ -366,11 +380,27 @@ def stats_inputs(sdir, profile) -> list:
             + [Path(sdir) / nodes_file(c) for c in profile["categories"]] + [Path(sdir) / "ct.nrrd"])
 
 
+#: the workstation's Segment Statistics record, beside series.json: the cluster's series.json
+#: comes back through Dropbox and replaces the workstation's, so the record also lives here
+STATS_RECORD = "stats.json"
+
+
+def stats_record(state, sdir) -> dict:
+    """The series' Segment Statistics record: from series.json, else from ``stats.json``."""
+    return (state or {}).get("stats") or read_json(Path(sdir) / STATS_RECORD) or {}
+
+
+def record_stats(sdir, state, record: dict):
+    state["stats"] = record
+    save_state(sdir, state)
+    write_json(Path(sdir) / STATS_RECORD, record)
+
+
 def stats_needed(state, sdir, profile) -> bool:
     if not state or not any(model_done(state, sdir, m["task"]) for m in profile["models"]):
         return False
-    s = state.get("stats") or {}
-    return (s.get("status") != "ok" or s.get("inputs") != file_signature(stats_inputs(sdir, profile))
+    s = stats_record(state, sdir)
+    return (s.get("status") != "ok" or not same_files(s.get("inputs"), file_signature(stats_inputs(sdir, profile)))
             or not (Path(sdir) / "stats.csv").is_file())
 
 
@@ -382,7 +412,7 @@ def series_status(state, sdir, tasks) -> str:
         return "skipped"
     done = [t for t in tasks if model_done(state, sdir, t)]
     failed = [t for t in tasks if state["models"].get(t, {}).get("status") == "failed" and t not in done]
-    measured = (state.get("stats") or {}).get("status") == "ok"
+    measured = stats_record(state, sdir).get("status") == "ok"
     if len(done) + len(failed) == len(tasks) and (measured or not done):
         if not failed:
             return "done"

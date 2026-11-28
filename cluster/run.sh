@@ -124,7 +124,7 @@ cmd_push() {
   [ "$DRY_RUN" = 1 ] && return
   jid=$(sbatch --parsable "${common[@]}" -p "$CPU_PARTITION" --cpus-per-task 2 --mem 4G --time 0-08:00:00 \
         --job-name cll-push --output "$OUT/logs/push-%j.out" \
-        --wrap "rclone copy '$OUT' '$remote' --exclude 'logs/**' --exclude '*.partial*' --transfers 8 --checkers 16 \
+        --wrap "rclone copy '$OUT' '$remote' --exclude 'logs/**' --exclude '*.partial*' --exclude .segment.lock --transfers 8 --checkers 16 \
                 --dropbox-chunk-size 128M --check-first --retries 5 --low-level-retries 20 \
                 --stats 30s --stats-one-line-date --stats-log-level NOTICE")
   remember "$jid" "$OUT/logs/push-$jid.out"
