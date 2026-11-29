@@ -290,6 +290,10 @@ class Review:
                 progress(f"loading T{tp['k']} ({tp.get('study_date')})…")
                 self.rows[tp["k"]] = Row(self.out, tp, self.data.get("categories"))
                 slicer.app.processEvents()
+        from . import register
+        for k in self.rows:                      # Local align's first press, ready in advance
+            if k and k not in self._index:
+                self._index[k] = register.sample_index(self.registration(k).get("candidates") or [], "fixed")
 
     def close(self):
         self.fade.stop()
