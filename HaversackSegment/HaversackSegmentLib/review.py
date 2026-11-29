@@ -246,8 +246,8 @@ class Row:
                 d.SetSegmentOpacity3D(sid, (1.0 if on else others_3d) * base)
 
     def set_reference(self, name):
-        """Outline the reference structure in the slice views (a copy of that one segment). It is
-        not shown in 3D: those views show the nodes only."""
+        """The reference structure, a copy of that one segment (see ``reference_in`` for where it
+        shows)."""
         if name == self.reference or self.anatomy is None:
             return
         self.reference = name
@@ -259,10 +259,18 @@ class Row:
         if sid is None:
             return
         target.CopySegmentFromSegmentation(src, sid)
+        self.context.CreateClosedSurfaceRepresentation()     # for the 4-up's 3D view
         d = self.context.GetDisplayNode()
         d.SetOpacity2DFill(0.0)
         d.SetOpacity2DOutline(0.6)
-        d.SetVisibility3D(False)                 # the 3D views show nodes only
+        d.SetOpacity3D(0.4)
+
+    def reference_in(self, mode):
+        """Where the reference shows: outlined in the timeline's slice views; in the 4-up only in
+        its 3D view, beside the nodes it aligns (and fading with them)."""
+        d = self.context.GetDisplayNode()
+        d.SetVisibility2D(mode == "timeline")
+        d.SetVisibility3D(mode == "animate")
 
     def set_matrix(self, m):
         self.transform.SetMatrixTransformToParent(matrix4(m))
@@ -407,6 +415,7 @@ class Review:
             if w3 is not None:
                 ids.append(w3.mrmlViewNode().GetID())
             row.show_in(ids)
+            row.reference_in("timeline")
             if track is None:
                 continue
             m, _c0, node_ids, ref = self.placement(track, k)
@@ -471,12 +480,15 @@ class Review:
                 row.context.GetDisplayNode().SetVisibility(False)
 
     def show_alignment(self, used):
-        """After a drag: each row outlines the structure it was aligned on in its slice views (the
-        3D views show nodes only) and says so. ``used`` is ``{k: (structure, rms)}``."""
+        """After a drag: each row shows the structure it was aligned on (``Row.reference_in``) and
+        says so. ``used`` is ``{k: (structure, rms)}``."""
         names = [n for k, (n, _r) in used.items() if k != 0 and n not in ("whole body", "none")]
         common = max(set(names), key=names.count) if names else None
         with slicer.util.RenderBlocker():
             self._show_alignment(used, common)
+        if self.mode == "animate":                   # the references fade with their rows again
+            self.fade._weights = {}
+            self.fade._apply(force_text=True)
 
     def _show_alignment(self, used, common):
         for k, (name, rms) in used.items():
@@ -486,8 +498,8 @@ class Review:
             ref = common if k == 0 else (name if name not in ("whole body", "none") else None)
             if ref:
                 row.set_reference(ref)
-            # outlined in the timeline's slice views; the 4-up's film shows nodes only
-            row.context.GetDisplayNode().SetVisibility(bool(ref) and self.mode == "timeline")
+            row.reference_in(self.mode)
+            row.context.GetDisplayNode().SetVisibility(bool(ref))
             if self.mode == "timeline":
                 w3 = three_d_widget(f"T{k}3D")
                 if w3 is not None:
@@ -706,7 +718,7 @@ class CrossFade:
         for k in self.ks:
             row = r.rows[k]
             row.show_in(ids)
-            row.context.GetDisplayNode().SetVisibility(False)    # the film is of the nodes only
+            row.reference_in("animate")
             if track is not None:
                 m, _c0, node_ids, ref = r.placement(track, k)
                 row.set_matrix(m)
@@ -752,7 +764,7 @@ class CrossFade:
             if self._weights.get(k) == weight:
                 continue
             self._weights[k] = weight
-            for seg in row.nodes.values():
+            for seg in row.segmentations():          # the nodes, and the structure they are aligned on
                 d = seg.GetDisplayNode()
                 d.SetVisibility(weight > 0.02)
                 d.SetOpacity(max(0.0, min(1.0, weight)))
@@ -971,14 +983,33 @@ class LocalAlign:
         self._down = (name, w.mrmlSliceNode())
         self._applied = {}
         self._at = self._ras(self._down[1], inter)
-        lm = slicer.app.layoutManager()
-        self._paused = [lm.threeDWidget(i).threeDView() for i in range(lm.threeDViewCount)]
-        for v in self._paused:                   # 3D catches up on release
-            v.pauseRender()
-        if hasattr(r, "hide_references"):        # stale once the structure changes; shown on release
-            r.hide_references()
-        self._update(jump=True)
+        self._pause3d()                          # 3D catches up on release
+        try:
+            if hasattr(r, "hide_references"):    # stale once the structure changes; shown on release
+                r.hide_references()
+            self._update(jump=True)
+        except Exception:
+            self._down = None
+            self._resume3d()
+            raise
         return True
+
+    def _pause3d(self):
+        lm = slicer.app.layoutManager()
+        self._resume3d()                         # never two pauses of ours on one view
+        self._paused = [lm.threeDWidget(i).threeDView() for i in range(lm.threeDViewCount)]
+        for v in self._paused:
+            v.pauseRender()
+
+    def _resume3d(self):
+        """Exactly the pauses _pause3d made. A pause left behind wedges a view for good: it
+        neither renders nor follows the mouse (ctkVTKAbstractView counts pauses)."""
+        paused, self._paused = self._paused, []
+        for v in paused:
+            try:
+                v.resumeRender()
+            except Exception:
+                pass
 
     @staticmethod
     def _ras(slice_node, inter):
@@ -1035,13 +1066,13 @@ class LocalAlign:
     def _release(self):
         self._timer.stop()
         self._rest.stop()
-        if self._at is not None:
-            self._update(jump=True)
-        self._down = None
-        self._hide_crosses()
-        for v in self._paused:
-            v.resumeRender()
-        self._paused = []
+        try:
+            if self._at is not None:
+                self._update(jump=True)
+        finally:
+            self._down = None
+            self._hide_crosses()
+            self._resume3d()
         used, r = dict(self._used), self.review()
         if r is not None and used:
             qt.QTimer.singleShot(0, lambda: r.show_alignment(used))

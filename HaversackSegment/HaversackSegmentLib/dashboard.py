@@ -299,7 +299,11 @@ function drawFrame(id) {
                     align: flip ? "right" : "left", verticalAlign: "top", textAlign: flip ? "right" : "left", textVerticalAlign: "top"}});
   c.setOption({graphic: els}, {replaceMerge: ["graphic"]});
 }
-function drawFrames() { drawFrame("c1"); drawFrame("c2"); }
+function drawFrames() {
+  for (const id of ["c1", "c2"]) {
+    try { drawFrame(id); } catch (err) { console.log(`frame cursor on ${id}: ${err}`); }   // never break the page
+  }
+}
 function updatePlayer() {
   const el = document.getElementById("player");
   el.hidden = !frame.active;

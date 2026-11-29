@@ -221,8 +221,9 @@ The `tracking` column names the regions a series is tracked in (`chest`, `abdome
     mouse rests, and on release, every view's plane moves through the point. The views of the
     other orientations are also centred on it (Slicer's centred jump), so the anatomy under the
     cursor is in view in all of them.
-  - On release, each row outlines the structure it was aligned on in its slice views and gives
-    its fit's RMS, and the alignment stays. The 3D views, and the 4-up's film, show nodes only.
+  - On release, each row shows the structure it was aligned on and gives its fit's RMS, and the
+    alignment stays. The structure is outlined in the timeline's slice views; in the 4-up it is
+    a surface in the 3D view, cross-fading with its time point's nodes.
   - Shift, Ctrl and Alt drags and double clicks are Slicer's as usual; untick **Local align**
     for Slicer's own left-drag (window/level). It is active only while this module is shown.
   - The fits are the ones tracking computed (`reg_T<k>_to_T0.json`, about 40 s per pair), so

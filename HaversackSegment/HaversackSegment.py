@@ -1616,8 +1616,11 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
                 self.rows = {0: Row(), 1: Row()}
                 self.shown = []
                 self.split = 0.0                         # R of the boundary between the two
+                self.fail = False
 
             def local_fit(self, k, at):
+                if self.fail:
+                    raise RuntimeError("a fit that fails")
                 name = "left" if at[0] < self.split else "right"
                 return ("baseline", np.eye(4).tolist(), None) if k == 0 else (name, fits[name], 1.0)
 
@@ -1649,6 +1652,19 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
                 for _ in range(20):
                     slicer.app.processEvents()
 
+            def renders_3d():
+                """Whether the 4-up's 3D view still renders when asked (a pause left behind by a
+                drag wedges it: no rendering, no rotating)."""
+                view = review.CrossFade.three_d().threeDView()
+                done = []
+                tag = view.renderWindow().AddObserver("EndEvent", lambda c, e: done.append(1))
+                view.scheduleRender()
+                for _ in range(40):
+                    slicer.app.processEvents()
+                    time.sleep(0.005)
+                view.renderWindow().RemoveObserver(tag)
+                return bool(done)
+
             event("LeftButtonPressEvent", xl, y0)
             self.assertEqual(reached, [], "the press went on to Slicer's own handling")
             self.assertEqual(stub.rows[1].shift(), [5, 0])
@@ -1663,6 +1679,14 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
             self.assertEqual(len(stub.shown), 1)
             self.assertEqual(stub.shown[0][1][0], "right")
             self.assertEqual(tool._paused, [])
+            self.assertTrue(renders_3d(), "a 3D view was left paused by the drag")
+            stub.fail = True                                    # a press whose alignment fails
+            event("LeftButtonPressEvent", xl, y0)
+            event("LeftButtonReleaseEvent", xl, y0)
+            stub.fail = False
+            self.assertIsNone(tool._down)
+            self.assertTrue(renders_3d(), "a failed press left a 3D view paused")
+            reached.clear()
             event("LeftButtonPressEvent", xl, y0, shift=1)      # Shift: Slicer's
             event("LeftButtonReleaseEvent", xl, y0, shift=1)
             self.assertEqual(len(reached), 1)

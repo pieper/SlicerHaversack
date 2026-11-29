@@ -189,6 +189,29 @@ item exists.
 
 **Fix idea.** Defer per-segment items until the node's item is created, or log once per node.
 
+## 11. A leaked render pause wedges a view, and nothing can tell
+
+**Symptom.** After a session of Local align drags and module reloads, the 4-up's 3D view stopped
+rendering. Rotating and zooming moved the camera, but nothing was drawn. A scheduled render
+never completed, while `forceRender()` still drew. One `setRenderPaused(False)` brought the view
+back, so one pause was outstanding.
+
+**Cause.** `ctkVTKAbstractView` counts `pauseRender()` / `resumeRender()` calls, and while the
+count is above zero it drops scheduled renders. Python can't read the count: there is no
+`isRenderPaused` or `pauseRenderCount` in the wrapping, only `pauseRender` and
+`setRenderPaused`. So code can't check or repair a leak. The pause was ours: the drag tool pauses
+the 3D views while the button is down, and some path skipped the matching resume.
+
+**Workaround.** Pause and resume only through one helper that records exactly what it paused.
+Resume in `finally` on both the press and the release paths. The self-test checks that the 3D
+view still renders after a drag, and after a press whose alignment raises an error.
+
+**Fix ideas.**
+- Expose the pause count (or an `isRenderPaused()`) to Python.
+- Log a warning when a view has been paused for more than a few seconds.
+- Make `slicer.util.RenderBlocker` accept specific views, so per-view pauses get the same
+  context-manager safety.
+
 ## Not Slicer's, for the record
 
 - Our own leak: a self-test that failed before its `try/finally` left its interactor observers
