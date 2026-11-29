@@ -246,7 +246,8 @@ class Row:
                 d.SetSegmentOpacity3D(sid, (1.0 if on else others_3d) * base)
 
     def set_reference(self, name):
-        """Show the reference structure (a copy of that one segment, so only it gets a surface)."""
+        """Outline the reference structure in the slice views (a copy of that one segment). It is
+        not shown in 3D: those views show the nodes only."""
         if name == self.reference or self.anatomy is None:
             return
         self.reference = name
@@ -258,11 +259,10 @@ class Row:
         if sid is None:
             return
         target.CopySegmentFromSegmentation(src, sid)
-        self.context.CreateClosedSurfaceRepresentation()
         d = self.context.GetDisplayNode()
         d.SetOpacity2DFill(0.0)
         d.SetOpacity2DOutline(0.6)
-        d.SetOpacity3D(0.15)
+        d.SetVisibility3D(False)                 # the 3D views show nodes only
 
     def set_matrix(self, m):
         self.transform.SetMatrixTransformToParent(matrix4(m))
@@ -471,8 +471,8 @@ class Review:
                 row.context.GetDisplayNode().SetVisibility(False)
 
     def show_alignment(self, used):
-        """After a drag: each row shows the structure it was aligned on (an outline in 2D, a faint
-        surface in 3D) and says so. ``used`` is ``{k: (structure, rms)}``."""
+        """After a drag: each row outlines the structure it was aligned on in its slice views (the
+        3D views show nodes only) and says so. ``used`` is ``{k: (structure, rms)}``."""
         names = [n for k, (n, _r) in used.items() if k != 0 and n not in ("whole body", "none")]
         common = max(set(names), key=names.count) if names else None
         with slicer.util.RenderBlocker():
@@ -486,7 +486,8 @@ class Review:
             ref = common if k == 0 else (name if name not in ("whole body", "none") else None)
             if ref:
                 row.set_reference(ref)
-            row.context.GetDisplayNode().SetVisibility(bool(ref))
+            # outlined in the timeline's slice views; the 4-up's film shows nodes only
+            row.context.GetDisplayNode().SetVisibility(bool(ref) and self.mode == "timeline")
             if self.mode == "timeline":
                 w3 = three_d_widget(f"T{k}3D")
                 if w3 is not None:
@@ -705,6 +706,7 @@ class CrossFade:
         for k in self.ks:
             row = r.rows[k]
             row.show_in(ids)
+            row.context.GetDisplayNode().SetVisibility(False)    # the film is of the nodes only
             if track is not None:
                 m, _c0, node_ids, ref = r.placement(track, k)
                 row.set_matrix(m)
@@ -750,7 +752,7 @@ class CrossFade:
             if self._weights.get(k) == weight:
                 continue
             self._weights[k] = weight
-            for seg in row.segmentations():
+            for seg in row.nodes.values():
                 d = seg.GetDisplayNode()
                 d.SetVisibility(weight > 0.02)
                 d.SetOpacity(max(0.0, min(1.0, weight)))
