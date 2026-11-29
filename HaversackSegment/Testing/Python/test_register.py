@@ -187,6 +187,21 @@ class TestReferences:
         fits["vertebrae_C1"]["improvement"] = 0.5            # did not converge: the next one
         assert register.choose_reference([0, 0, 1], "fixed", cands, fits)[0] == "skull"
 
+    def test_all_candidates_measured_at_once_agree_with_one_at_a_time(self):
+        rng = np.random.default_rng(3)
+        cands = [{"name": f"s{i}", "trusted": bool(i % 2), "fixed_samples": rng.normal(i * 20, 5, (n, 3)).tolist()}
+                 for i, n in enumerate((1, 64, 7, 30))]
+        cands.append({"name": "empty", "trusted": True, "fixed_samples": []})
+        index = register.sample_index(cands)
+        fits = {c["name"]: {"improvement": 0.95} for c in cands}
+        for point in rng.normal(30, 30, (20, 3)):
+            got = register.nearest_distances(point, index)
+            assert set(got) == {"s0", "s1", "s2", "s3"}
+            for c in cands[:4]:
+                assert got[c["name"]] == pytest.approx(register.nearest_distance(point, c["fixed_samples"]))
+            assert (register.choose_reference(point, "fixed", cands, fits, distances=got)
+                    == register.choose_reference(point, "fixed", cands, fits))
+
     def test_register_pair_on_two_structures(self):
         """End to end on synthetic labels: two L-shapes, a known motion, both found."""
         a = shape()

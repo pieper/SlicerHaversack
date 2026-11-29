@@ -204,8 +204,10 @@ class Row:
             self.anatomy = slicer.util.loadSegmentation(str(anat))
             self.anatomy.SetName(f"{label} anatomy")
             self.anatomy.SetAttribute(TAG, "1")
-            self.anatomy.SetAndObserveTransformNodeID(self.transform.GetID())
+            # only the source the reference is copied from: never shown, so neither transformed
+            # nor in any view (each would cost every realignment a pipeline update per segment)
             self.anatomy.GetDisplayNode().SetVisibility(False)
+            self.anatomy.GetDisplayNode().SetViewNodeIDs(["HaversackReviewNoView"])
         self.context = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"{label} reference")
         self.context.SetAttribute(TAG, "1")
         self.context.CreateDefaultDisplayNodes()
@@ -275,6 +277,7 @@ class Review:
         self.margin = 0.3
         self.mode = "timeline"
         self._regs = {}
+        self._index = {}                             # k -> register.sample_index of row k's structures
         self.fade = CrossFade(self)
 
     # -- loading --
@@ -366,7 +369,13 @@ class Review:
         ks = sorted(self.rows)
         if not ks:
             return
+        # the layout first (it makes the rows' views), then everything else with one render at
+        # the end, not one per change (6 s -> 0.7 s for six rows)
         set_layout(LAYOUT_ID, timeline_layout_xml([(k, f"T{k} {self.rows[k].tp.get('study_date') or ''}") for k in ks]))
+        with slicer.util.RenderBlocker():
+            self._timeline(ks)
+
+    def _timeline(self, ks):
         lm = slicer.app.layoutManager()
         track = self.track
         center, half = self.track_box(track)
@@ -402,11 +411,78 @@ class Review:
                     fit_slice(w.mrmlSliceNode(), center, half)
             frame_3d(w3, center, half)
             if w3 is not None:
-                point = next((p for p in track["points"] if p["k"] == k), None)
-                text = (f"{track['name']}\nT{k} {row.tp.get('study_date') or ''}: "
-                        + (f"{point['ml']:.2f} mL ({point['status']})" if point else "not yet seen")
-                        + (f"\naligned on {ref}" if ref else ""))
-                annotate_3d(w3, text)
+                annotate_3d(w3, self.row_text(k, f"aligned on {ref}" if ref else ""))
+
+    def row_text(self, k, aligned=""):
+        """The corner text of row k's 3D view: the track's volume there, and what the row is
+        aligned on."""
+        row = self.rows[k]
+        lines = []
+        if self.track is not None:
+            point = next((p for p in self.track["points"] if p["k"] == k), None)
+            lines += [self.track["name"], f"T{k} {row.tp.get('study_date') or ''}: "
+                      + (f"{point['ml']:.2f} mL ({point['status']})" if point else "not yet seen")]
+        else:
+            lines.append(f"T{k} {row.tp.get('study_date') or ''}")
+        if aligned:
+            lines.append(aligned)
+        return "\n".join(lines)
+
+    # -- local alignment (the drag tool) --
+
+    def local_fit(self, k, at):
+        """``(structure, matrix Tk -> T0, rms mm)`` that align row k on the anatomy at ``at`` (a
+        point in T0's frame), chosen as the LNQ PET/CT viewer's Local align chooses: the
+        structures whose own voxels come nearest, trusted ones first, the first whose fit
+        converged. T0 is the identity; with no structure fitted, the whole-body fit."""
+        if k == 0:
+            return "baseline", np.eye(4).tolist(), None
+        from . import register
+        reg = self.registration(k)
+        if k not in self._index:
+            self._index[k] = register.sample_index(reg.get("candidates") or [], "fixed")
+        params = (reg.get("key") or {}).get("params") or {}
+        name, fit, _d = register.choose_reference(
+            at, "fixed", reg.get("candidates") or [], reg.get("structures") or {},
+            min_improvement=params.get("min_improvement", 0.9), tries=params.get("tries", 6),
+            distances=register.nearest_distances(at, self._index[k]))
+        if fit is not None:
+            return name, fit["matrix"], fit.get("rms_mm")
+        g = reg.get("global") or {}
+        if g.get("matrix"):
+            return "whole body", g["matrix"], g.get("rms_mm")
+        return "none", np.eye(4).tolist(), None
+
+    def hide_references(self):
+        """While a drag realigns the rows, their reference outlines would only lag behind (and
+        moving them costs more than moving the CT): hidden until ``show_alignment``."""
+        with slicer.util.RenderBlocker():
+            for row in self.rows.values():
+                row.context.GetDisplayNode().SetVisibility(False)
+
+    def show_alignment(self, used):
+        """After a drag: each row shows the structure it was aligned on (an outline in 2D, a faint
+        surface in 3D) and says so. ``used`` is ``{k: (structure, rms)}``."""
+        names = [n for k, (n, _r) in used.items() if k != 0 and n not in ("whole body", "none")]
+        common = max(set(names), key=names.count) if names else None
+        with slicer.util.RenderBlocker():
+            self._show_alignment(used, common)
+
+    def _show_alignment(self, used, common):
+        for k, (name, rms) in used.items():
+            row = self.rows.get(k)
+            if row is None:
+                continue
+            ref = common if k == 0 else (name if name not in ("whole body", "none") else None)
+            if ref:
+                row.set_reference(ref)
+            row.context.GetDisplayNode().SetVisibility(bool(ref))
+            if self.mode == "timeline":
+                w3 = three_d_widget(f"T{k}3D")
+                if w3 is not None:
+                    text = ("baseline" if k == 0 else f"aligned on {name}"
+                            + (f" ({rms:.1f} mm)" if rms is not None else ""))
+                    annotate_3d(w3, self.row_text(k, text))
 
 
 def annotate_3d(widget, text):
@@ -490,6 +566,10 @@ class CrossFade:
         return ids
 
     def place(self):
+        with slicer.util.RenderBlocker():
+            self._place()
+
+    def _place(self):
         """Transforms, centring and zoom for the selected track, on the 4-up views."""
         r = self.review
         track = r.track
@@ -515,6 +595,10 @@ class CrossFade:
         self._apply()
 
     def _apply(self):
+        with slicer.util.RenderBlocker():        # one render per step of the fade
+            self._apply_step()
+
+    def _apply_step(self):
         """Show the current pair at the current fraction."""
         r = self.review
         ks = self.ks
@@ -554,6 +638,256 @@ class CrossFade:
                 self.k_index = (self.k_index + 1) % max(1, len(self.ks) - 1)
                 self.t, self.held = 0.0, 0.0
         self._apply()
+
+
+# ------------------------------------------------------------------------------------------------
+# the drag tool
+# ------------------------------------------------------------------------------------------------
+
+
+class LocalAlign:
+    """The LNQ PET/CT viewer's Local align, for every time point at once: press and drag on any
+    slice view showing the review's CT, and every row is aligned on the structure nearest the
+    cursor (``Review.local_fit``: that structure's own rigid fit, Tk -> T0). While the button is
+    down the other views jump to the point and a faint cross marks it there; the cross goes on
+    release, and the alignment stays. Shift, Ctrl, Alt and double clicks are left to Slicer, and
+    so is every view that is not showing the review."""
+
+    EVENTS = ("LeftButtonPressEvent", "MouseMoveEvent", "LeftButtonReleaseEvent")
+    COLOR = (1.0, 0.82, 0.5)                   # the PET/CT viewer's aiming colour
+    OPACITY = 0.45
+    GAP = 8                                    # px kept clear around the point
+
+    def __init__(self, review, status=lambda text: None):
+        self.review = review                   # () -> the current Review, or None
+        self.status = status
+        self.enabled = True
+        self.active = False
+        self._observed = {}                    # view name -> (interactor, {event: observer tag})
+        self._crosses = {}                     # view name -> (renderer, actor)
+        self._down = None                      # (view name, slice node) while the button is held
+        self._at = None
+        self._applied = {}                     # k -> structure applied during this drag
+        self._used = {}
+        self._connected = False
+        self._paused = []                      # the 3D views paused for the drag
+        self._timer = qt.QTimer()
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(15)            # follow the mouse, but at most one update per 15 ms
+        self._timer.connect("timeout()", lambda: self._update(jump=False))
+        self._rest = qt.QTimer()               # the views jump to the point once the mouse rests
+        self._rest.setSingleShot(True)
+        self._rest.setInterval(200)
+        self._rest.connect("timeout()", lambda: self._update(jump=True) if self._down else None)
+
+    # -- observing the views --
+
+    def setActive(self, on):
+        self.active = bool(on)
+        if self.active:
+            self.install()
+        else:
+            self.uninstall()
+
+    def install(self):
+        """Observe every slice view; called again whenever the layout changes (new rows)."""
+        lm = slicer.app.layoutManager()
+        if lm is None:
+            return
+        if not self._connected:
+            lm.connect("layoutChanged(int)", self._onLayout)
+            self._connected = True
+        for name in lm.sliceViewNames():
+            w = lm.sliceWidget(name)
+            if w is None:
+                continue
+            inter = w.sliceView().interactorStyle().GetInteractor()
+            seen = self._observed.get(name)
+            if seen is not None and seen[0] is inter:
+                continue
+            if seen is not None:
+                self._forget(name)
+            tags = {e: inter.AddObserver(e, lambda caller, event, n=name: self._on(n, caller, event), 1.0)
+                    for e in self.EVENTS}
+            self._observed[name] = (inter, tags)
+
+    def uninstall(self):
+        if self._down is not None:
+            self._release()
+        for name in list(self._observed):
+            self._forget(name)
+
+    def _onLayout(self, _layout):
+        if self.active:
+            self.install()
+
+    def _forget(self, name):
+        inter, tags = self._observed.pop(name)
+        for t in tags.values():
+            inter.RemoveObserver(t)
+
+    def _abort(self, name, event):
+        """Keep this event from Slicer's own handling (which observes at a lower priority)."""
+        inter, tags = self._observed[name]
+        inter.GetCommand(tags[event]).SetAbortFlag(1)
+
+    # -- the gesture --
+
+    def _on(self, name, inter, event):
+        if event == "LeftButtonPressEvent":
+            if self._grab(name, inter):
+                self._abort(name, event)
+            return
+        if self._down is None or self._down[0] != name:
+            return
+        if event == "MouseMoveEvent":            # not aborted: the data probe still follows
+            self._at = self._ras(self._down[1], inter)
+            if not self._timer.isActive():
+                self._timer.start()
+            self._rest.start()
+            return
+        self._abort(name, event)                 # the release of a press Slicer never saw
+        self._at = self._ras(self._down[1], inter)
+        self._release()
+
+    def _grab(self, name, inter) -> bool:
+        if not (self.enabled and self.active):
+            return False
+        if inter.GetShiftKey() or inter.GetControlKey() or inter.GetAltKey() or inter.GetRepeatCount():
+            return False
+        r = self.review()
+        if r is None or not r.rows:
+            return False
+        w = slicer.app.layoutManager().sliceWidget(name)
+        if w is None:
+            return False
+        bg = slicer.mrmlScene.GetNodeByID(w.mrmlSliceCompositeNode().GetBackgroundVolumeID() or "")
+        # the same node, not the same ID: a closed scene hands its IDs out again
+        if bg is None or not any(row.volume is bg and row.volume.GetScene() for row in r.rows.values()):
+            return False
+        self._down = (name, w.mrmlSliceNode())
+        self._applied = {}
+        self._at = self._ras(self._down[1], inter)
+        lm = slicer.app.layoutManager()
+        self._paused = [lm.threeDWidget(i).threeDView() for i in range(lm.threeDViewCount)]
+        for v in self._paused:                   # 3D catches up on release
+            v.pauseRender()
+        if hasattr(r, "hide_references"):        # stale once the structure changes; shown on release
+            r.hide_references()
+        self._update(jump=True)
+        return True
+
+    @staticmethod
+    def _ras(slice_node, inter):
+        x, y = inter.GetEventPosition()
+        return list(slice_node.GetXYToRAS().MultiplyPoint((float(x), float(y), 0.0, 1.0))[:3])
+
+    def _update(self, jump=False):
+        """Align every row on the structure at the point, and move the crosses to it. With
+        ``jump`` the other views' planes go through the point too: that reslices every row's
+        CT, so it is done on press, when the mouse rests, and on release, not on every move."""
+        r = self.review()
+        at = self._at
+        if r is None or at is None:
+            return
+        used = {}
+        with slicer.util.RenderBlocker():        # one render for all of it, not one per change
+            for k, row in r.rows.items():
+                name, m, rms = r.local_fit(k, at)
+                used[k] = (name, rms)
+                if self._applied.get(k) != name:     # a fit only changes when the structure does
+                    row.set_matrix(m)
+                    self._applied[k] = name
+            source = self._down[1] if self._down else None
+            if jump:
+                slicer.vtkMRMLSliceNode.JumpAllSlices(slicer.mrmlScene, at[0], at[1], at[2],
+                                                      slicer.vtkMRMLSliceNode.OffsetJumpSlice,
+                                                      source.GetViewGroup() if source else -1, source)
+            self._show_crosses(at)
+        self._used = used
+        self.status(self.describe(used))
+
+    def _release(self):
+        self._timer.stop()
+        self._rest.stop()
+        if self._at is not None:
+            self._update(jump=True)
+        self._down = None
+        self._hide_crosses()
+        for v in self._paused:
+            v.resumeRender()
+        self._paused = []
+        used, r = dict(self._used), self.review()
+        if r is not None and used:
+            qt.QTimer.singleShot(0, lambda: r.show_alignment(used))
+
+    @staticmethod
+    def describe(used) -> str:
+        """``Local align · vertebrae_L3: T1 1.0 mm, T2 1.1 mm; aorta: T3 2.3 mm``."""
+        by = {}
+        for k, (name, rms) in sorted(used.items()):
+            if k != 0:
+                by.setdefault(name, []).append(f"T{k}" + (f" {rms:.1f} mm" if rms is not None else ""))
+        if not by:
+            return "Local align: only the baseline is loaded."
+        return "Local align · " + "; ".join(f"{n}: {', '.join(v)}" for n, v in by.items())
+
+    # -- the faint cross in the other views --
+
+    def _cross(self, name, w):
+        if name not in self._crosses:
+            pts, lines = vtk.vtkPoints(), vtk.vtkCellArray()
+            far, g = 10000.0, float(self.GAP)
+            for x0, y0, x1, y1 in ((-far, 0, -g, 0), (g, 0, far, 0), (0, -far, 0, -g), (0, g, 0, far)):
+                lines.InsertNextCell(2)
+                lines.InsertCellPoint(pts.InsertNextPoint(x0, y0, 0.0))
+                lines.InsertCellPoint(pts.InsertNextPoint(x1, y1, 0.0))
+            poly = vtk.vtkPolyData()
+            poly.SetPoints(pts)
+            poly.SetLines(lines)
+            mapper = vtk.vtkPolyDataMapper2D()
+            mapper.SetInputData(poly)
+            actor = vtk.vtkActor2D()
+            actor.SetMapper(mapper)
+            prop = actor.GetProperty()
+            prop.SetColor(*self.COLOR)
+            prop.SetOpacity(self.OPACITY)
+            prop.SetLineWidth(1)
+            actor.SetVisibility(False)
+            renderer = w.sliceView().renderWindow().GetRenderers().GetItemAsObject(0)
+            renderer.AddActor2D(actor)
+            self._crosses[name] = (renderer, actor)
+        return self._crosses[name][1]
+
+    def _show_crosses(self, at):
+        lm = slicer.app.layoutManager()
+        inv = vtk.vtkMatrix4x4()
+        for name in lm.sliceViewNames():
+            w = lm.sliceWidget(name)
+            if w is None or not w.isVisible():
+                continue
+            actor = self._cross(name, w)
+            if self._down is not None and name == self._down[0]:
+                actor.SetVisibility(False)
+                continue
+            vtk.vtkMatrix4x4.Invert(w.mrmlSliceNode().GetXYToRAS(), inv)
+            x, y = inv.MultiplyPoint((at[0], at[1], at[2], 1.0))[:2]
+            actor.SetPosition(x, y)
+            actor.SetVisibility(True)
+            w.sliceView().scheduleRender()
+
+    def _hide_crosses(self):
+        lm = slicer.app.layoutManager()
+        for name, (_renderer, actor) in self._crosses.items():
+            if actor.GetVisibility():
+                actor.SetVisibility(False)
+                w = lm.sliceWidget(name)
+                if w is not None:
+                    w.sliceView().scheduleRender()
+
+    def crossVisible(self) -> dict:
+        """``{view name: shown}``, for the tests."""
+        return {n: bool(a.GetVisibility()) for n, (_r, a) in self._crosses.items()}
 
 
 # ------------------------------------------------------------------------------------------------
@@ -654,6 +988,22 @@ class ReviewPanel:
         modes.addWidget(qt.QLabel("fade"))
         modes.addWidget(self.speedSlider, 1)
         lay.addLayout(modes)
+        self.alignCheck = qt.QCheckBox("Local align: drag on a slice view")
+        self.alignCheck.checked = True
+        self.alignCheck.toolTip = (
+            "Press and drag anywhere on a slice view: every time point is aligned on the structure "
+            "nearest the cursor (bone, airway, vessel or organ), with that structure's own rigid fit, "
+            "as the LNQ PET/CT viewer's Local align does. While the button is down the other views "
+            "follow the point and a faint cross marks it. Shift, Ctrl and Alt drags, and double "
+            "clicks, are Slicer's as usual; untick for Slicer's own left-drag (window/level).")
+        self.alignCheck.connect("toggled(bool)", self.onAlign)
+        lay.addWidget(self.alignCheck)
+        self.alignLabel = qt.QLabel("")
+        self.alignLabel.wordWrap = True
+        self.alignLabel.setStyleSheet("color: gray;")
+        lay.addWidget(self.alignLabel)
+        self.align = LocalAlign(lambda: self.review, lambda text: setattr(self.alignLabel, "text", text))
+        self._closeTag = slicer.mrmlScene.AddObserver(slicer.mrmlScene.EndCloseEvent, lambda *_: self.onSceneClosed())
         self.info = qt.QLabel("")
         self.info.wordWrap = True
         self.info.setStyleSheet("color: gray;")
@@ -814,6 +1164,20 @@ class ReviewPanel:
             if self.review.track:
                 self.review.show(self.review.track["id"])
 
+    def onSceneClosed(self):
+        """The scene was closed (File > Close Scene, or a test): the review's nodes are gone."""
+        if self.review is not None:
+            self.review.fade.stop()
+            self.review.rows = {}
+            self.review = None
+        self.alignLabel.text = ""
+
+    def onAlign(self, on):
+        self.align.enabled = bool(on)
+        self.alignLabel.text = "" if on else "Local align is off: left-drag is Slicer's again."
+
     def cleanup(self):
+        self.align.setActive(False)
+        slicer.mrmlScene.RemoveObserver(self._closeTag)
         if self.review is not None:
             self.review.fade.stop()

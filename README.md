@@ -204,6 +204,20 @@ The `tracking` column names the regions a series is tracked in (`chest`, `abdome
   - The rows are hot-linked. Scrolling, panning or zooming one row moves the others while the
     mouse moves. Shift moves every row's crosshair, and rotating one 3D view rotates them all.
 - **Animate 4-up** cross-fades from each time point to the next.
+- **Local align** (on by default) is the LNQ PET/CT viewer's tool, for every time point at once.
+  - Press and drag anywhere on a slice view. Every row is aligned on the structure nearest the
+    cursor (bone, airway, vessel or organ), with that structure's own rigid fit onto T0.
+  - The structure is chosen as in the viewer: by how close its own voxels come, trusted
+    structures first (not cut off differently by the two scans' fields of view), and the
+    first whose fit converged.
+  - While the button is down, a faint cross marks the point in the other views. When the
+    mouse rests, and on release, every view's plane moves through the point.
+  - On release, each row shows the structure it was aligned on and its fit's RMS, and the
+    alignment stays.
+  - Shift, Ctrl and Alt drags and double clicks are Slicer's as usual; untick **Local align**
+    for Slicer's own left-drag (window/level). It is active only while this module is shown.
+  - The fits are the ones tracking computed (`reg_T<k>_to_T0.json`, about 40 s per pair), so
+    the tool needs no computing of its own.
 
 **Results**
 - Point it at the clinical CSV (any accession-number column) and click **Rebuild summaries**.

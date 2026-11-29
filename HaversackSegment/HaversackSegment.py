@@ -1449,6 +1449,16 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
                 return ": " + line.strip()[:300]
         return ""
 
+    def enter(self):
+        # Review's Local align takes plain left-drags on the views showing the review, so only
+        # while this module is the one in front.
+        if getattr(self, "_review", None) is not None:
+            self._review.align.setActive(True)
+
+    def exit(self):
+        if getattr(self, "_review", None) is not None:
+            self._review.align.setActive(False)
+
     def cleanup(self):
         if getattr(self, "_heartbeat", None) is not None:
             self._heartbeat.stop()
@@ -1488,6 +1498,7 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         self.test_runner_parses_events()
         self.test_segment_statistics_of_nodes()
         self.test_timeline_layout()
+        self.test_local_align()
 
     def test_segment_statistics_of_nodes(self):
         """The batch's Segment Statistics: every label-map measurement and the intensity ones,
@@ -1549,6 +1560,98 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         for k in ks[1:]:
             self.assertAlmostEqual(lm.sliceWidget(f"T{k}Ax").sliceLogic().GetSliceOffset(), offset, places=3)
         lm.setLayout(review.FOUR_UP)
+
+    def test_local_align(self):
+        """Review's Local align: a press on a view showing a time point aligns every row on the
+        structure under the point and never reaches Slicer's own left-drag; the other views show
+        a faint cross until the release; Shift-drags and views not showing the review are
+        Slicer's."""
+        if slicer.app.layoutManager() is None:
+            return
+        import numpy as np
+        import vtk
+        lm = slicer.app.layoutManager()
+        review.set_layout(review.FOUR_UP)
+        volume = slicer.util.addVolumeFromArray(np.zeros((40, 40, 40), np.int16), name="local align test")
+        fits = {"left": [[1, 0, 0, 5], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+                "right": [[1, 0, 0, 0], [0, 1, 0, 9], [0, 0, 1, 0], [0, 0, 0, 1]]}
+
+        class Row:
+            def __init__(self):
+                self.volume = volume
+                self.transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+
+            def set_matrix(self, m):
+                self.transform.SetMatrixTransformToParent(review.matrix4(m))
+
+            def shift(self):
+                m = vtk.vtkMatrix4x4()
+                self.transform.GetMatrixTransformToParent(m)
+                return [m.GetElement(0, 3), m.GetElement(1, 3)]
+
+        class Stub:
+            def __init__(self):
+                self.rows = {0: Row(), 1: Row()}
+                self.shown = []
+                self.split = 0.0                         # R of the boundary between the two
+
+            def local_fit(self, k, at):
+                name = "left" if at[0] < self.split else "right"
+                return ("baseline", np.eye(4).tolist(), None) if k == 0 else (name, fits[name], 1.0)
+
+            def show_alignment(self, used):
+                self.shown.append(used)
+
+        stub = Stub()
+        tool = review.LocalAlign(lambda: stub)
+        red = lm.sliceWidget("Red")
+        inter = red.sliceView().interactorStyle().GetInteractor()
+        reached = []
+        probe = inter.AddObserver("LeftButtonPressEvent", lambda c, e: reached.append(e), 0.5)
+        try:
+            tool.setActive(True)
+            red.mrmlSliceCompositeNode().SetBackgroundVolumeID(volume.GetID())
+            red.sliceLogic().FitSliceToAll()
+            slicer.app.processEvents()
+            sn = red.mrmlSliceNode()
+            dims = sn.GetDimensions()
+            xyToRas = lambda x, y: sn.GetXYToRAS().MultiplyPoint((x, y, 0, 1))[:3]  # noqa: E731
+            x0, y0 = dims[0] // 2, dims[1] // 2
+            stub.split = xyToRas(x0, y0)[0]
+            xl = next(x for x in (x0 - 40, x0 + 40) if xyToRas(x, y0)[0] < stub.split)
+            xr = x0 - 40 if xl == x0 + 40 else x0 + 40
+
+            def event(name, x, y, shift=0):
+                inter.SetEventInformation(x, y, 0, shift, "\0", 0)
+                inter.InvokeEvent(getattr(vtk.vtkCommand, name))
+                for _ in range(20):
+                    slicer.app.processEvents()
+
+            event("LeftButtonPressEvent", xl, y0)
+            self.assertEqual(reached, [], "the press went on to Slicer's own handling")
+            self.assertEqual(stub.rows[1].shift(), [5, 0])
+            self.assertEqual(stub.rows[0].shift(), [0, 0])
+            shown = tool.crossVisible()
+            self.assertFalse(shown.get("Red", False))
+            self.assertTrue(shown.get("Yellow") and shown.get("Green"))
+            event("MouseMoveEvent", xr, y0)
+            self.assertEqual(stub.rows[1].shift(), [0, 9])
+            event("LeftButtonReleaseEvent", xr, y0)
+            self.assertFalse(any(tool.crossVisible().values()))
+            self.assertEqual(len(stub.shown), 1)
+            self.assertEqual(stub.shown[0][1][0], "right")
+            self.assertEqual(tool._paused, [])
+            event("LeftButtonPressEvent", xl, y0, shift=1)      # Shift: Slicer's
+            event("LeftButtonReleaseEvent", xl, y0, shift=1)
+            self.assertEqual(len(reached), 1)
+            self.assertEqual(stub.rows[1].shift(), [0, 9])
+            red.mrmlSliceCompositeNode().SetBackgroundVolumeID(None)   # not the review: Slicer's
+            event("LeftButtonPressEvent", xl, y0)
+            event("LeftButtonReleaseEvent", xl, y0)
+            self.assertEqual(len(reached), 2)
+        finally:
+            inter.RemoveObserver(probe)
+            tool.setActive(False)
 
     def test_extra_models_are_listed(self):
         manifest = fetch_model.load_manifest()

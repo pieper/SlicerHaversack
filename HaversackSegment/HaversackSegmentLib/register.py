@@ -342,26 +342,57 @@ def nearest_distance(point, samples) -> float:
     return float(np.sqrt(((s - np.asarray(point, dtype=float)) ** 2).sum(1).min()))
 
 
-def choose_reference(point, side: str, cands: list, fits: dict, *, min_improvement=0.9, tries=6):
+def sample_index(cands: list, side: str = "fixed"):
+    """Every candidate's sampled voxels (in the ``side`` study) in one array, so that
+    ``nearest_distances`` can measure a point against all of them at once, fast enough to follow
+    a mouse: ``(names, points, starts)``."""
+    key = "fixed_samples" if side == "fixed" else "moving_samples"
+    names, chunks = [], []
+    for c in cands:
+        pts = np.asarray(c.get(key) or [], dtype=float).reshape(-1, 3)
+        if len(pts):
+            names.append(c["name"])
+            chunks.append(pts)
+    if not chunks:
+        return [], np.zeros((0, 3)), np.zeros(0, dtype=int)
+    starts = np.cumsum([0] + [len(c) for c in chunks[:-1]]).astype(int)
+    return names, np.concatenate(chunks), starts
+
+
+def nearest_distances(point, index) -> dict:
+    """``{name: mm}``, how close each candidate's own voxels come to ``point`` (``nearest_distance``
+    for all of them at once, from a ``sample_index``)."""
+    names, pts, starts = index
+    if not names:
+        return {}
+    d2 = ((pts - np.asarray(point, dtype=float)) ** 2).sum(1)
+    return dict(zip(names, np.sqrt(np.minimum.reduceat(d2, starts)).tolist()))
+
+
+def choose_reference(point, side: str, cands: list, fits: dict, *, min_improvement=0.9, tries=6,
+                     distances: dict | None = None):
     """The structure to map a point with, as bone-align's ``nearest``: the ``tries`` structures
     whose voxels come closest to ``point`` (in the ``side`` study, "fixed" or "moving"); trusted
     ones first, the first whose fit converged wins. A trusted structure a little further away
     beats a truncated one underfoot. If none converged, the best one that came closest; None when
-    nothing was fitted at all. Returns ``(name, fit, distance_mm)``."""
+    nothing was fitted at all. Returns ``(name, fit, distance_mm)``. ``distances`` (from
+    ``nearest_distances``) saves measuring them again."""
     key = "fixed_samples" if side == "fixed" else "moving_samples"
-    near = sorted(cands, key=lambda c: nearest_distance(point, c[key]))[:tries]
+    if distances is None:
+        distances = {c["name"]: nearest_distance(point, c[key]) for c in cands if c.get(key)}
+    near = sorted((c for c in cands if c["name"] in distances), key=lambda c: distances[c["name"]])[:tries]
     for trusted in (True, False):
         for c in near:
             if c["trusted"] != trusted:
                 continue
             f = fits.get(c["name"])
             if f and f.get("improvement", 0) >= min_improvement:
-                return c["name"], f, nearest_distance(point, c[key])
+                return c["name"], f, distances[c["name"]]
     best = None
     for c in near:
         f = fits.get(c["name"])
         if f and (best is None or f["improvement"] > best[1]["improvement"]):
-            best = (c["name"], f, nearest_distance(point, c[key]))
+            best = (c["name"], f, distances[c["name"]])
     return best if best else (None, None, None)
 
 
