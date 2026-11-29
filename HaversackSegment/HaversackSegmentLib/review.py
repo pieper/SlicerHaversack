@@ -35,6 +35,7 @@ TAG = "HaversackReview"                # attribute on every node the review load
 SORT_ROLE = qt.Qt.UserRole + 1
 KEY_ROLE = qt.Qt.UserRole + 2
 ORIENTATIONS = (("Ax", "Axial"), ("Sag", "Sagittal"), ("Cor", "Coronal"))
+TIMELINE_GROUP = 1                     # the timeline's view group (the 4-up's views are in group 0)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -43,8 +44,9 @@ ORIENTATIONS = (("Ax", "Axial"), ("Sag", "Sagittal"), ("Cor", "Coronal"))
 
 
 def timeline_layout_xml(rows) -> str:
-    """One row per time point: ``rows`` are ``(k, label)``; views ``T<k>Ax/Sag/Cor`` and ``T<k>3D``,
-    each row its own view group so scrolling one row does not move the others."""
+    """One row per time point: ``rows`` are ``(k, label)``; views ``T<k>Ax/Sag/Cor`` and ``T<k>3D``.
+    Every row is in one view group, so the rows can be linked (``hot_link``): each row is aligned
+    on T0, so the same position in every row is the same place in the patient."""
     colors = ["#E6194B", "#3CB44B", "#4363D8", "#F58231", "#911EB4", "#42D4F4", "#F032E6", "#BFEF45",
               "#469990", "#9A6324"]
     parts = ['<layout type="vertical">']
@@ -56,11 +58,11 @@ def timeline_layout_xml(rows) -> str:
                          f'<property name="orientation" action="default">{orientation}</property>'
                          f'<property name="viewlabel" action="default">T{k}</property>'
                          f'<property name="viewcolor" action="default">{color}</property>'
-                         f'<property name="viewgroup" action="default">{k + 1}</property></view></item>')
+                         f'<property name="viewgroup" action="default">{TIMELINE_GROUP}</property></view></item>')
         parts.append(f'  <item><view class="vtkMRMLViewNode" singletontag="T{k}3D" type="secondary">'
                      f'<property name="viewlabel" action="default">{label}</property>'
                      f'<property name="viewcolor" action="default">{color}</property>'
-                     f'<property name="viewgroup" action="default">{k + 1}</property></view></item>')
+                     f'<property name="viewgroup" action="default">{TIMELINE_GROUP}</property></view></item>')
         parts.append(" </layout></item>")
     parts.append("</layout>")
     return "\n".join(parts)
@@ -76,6 +78,30 @@ def set_layout(layout_id, xml=None):
             node.AddLayoutDescription(layout_id, xml)
     lm.setLayout(layout_id)
     slicer.app.processEvents()
+
+
+def hot_link(slice_names=(), three_d_widgets=(), group=None):
+    """Link and hot-link slice views: scrolling, panning or zooming one moves the others while
+    the mouse moves, and Shift moves every view's crosshair. 3D views' cameras are linked too.
+    ``group`` also sets the views' view group (the layout's ``default`` properties only apply to
+    views it creates, not to views made by an earlier layout)."""
+    lm = slicer.app.layoutManager()
+    for name in slice_names:
+        w = lm.sliceWidget(name)
+        if w is None:
+            continue
+        if group is not None:
+            w.mrmlSliceNode().SetViewGroup(group)
+        comp = w.mrmlSliceCompositeNode()
+        comp.SetLinkedControl(1)
+        comp.SetHotLinkedControl(1)
+    for w in three_d_widgets:
+        if w is None:
+            continue
+        vn = w.mrmlViewNode()
+        if group is not None:
+            vn.SetViewGroup(group)
+        vn.SetLinkedControl(1)
 
 
 def three_d_widget(tag):
@@ -296,9 +322,21 @@ class Review:
         g = reg.get("global") or {}
         return g.get("matrix") or np.eye(4).tolist(), c0, [], "whole body"
 
-    def half_extent(self, track):
-        """Half-extents (R, A, S) of the largest of the track's boxes in T0's frame, plus the margin."""
-        half = np.array([10.0, 10.0, 10.0])
+    def track_box(self, track):
+        """``(centre, half-extents (R, A, S))`` that frame every row of the track in T0's frame.
+
+        The rows are linked, so they share one centre: the median of the track's positions,
+        which the planes then cut through in most rows even when a mass shrinks to a residual
+        node off its centre. The half-extents reach every corner of every box from there, plus
+        the margin, at one zoom for all rows."""
+        if track is None:
+            return None, [60.0, 60.0, 60.0]
+        cs = [p["centroid_t0"] for p in track["points"] if p.get("centroid_t0") and p["status"] != "merged"]
+        cs = cs or [p["centroid_t0"] for p in track["points"] if p.get("centroid_t0")]
+        if not cs:
+            return None, [60.0, 60.0, 60.0]
+        center = np.median(np.array(cs, float), axis=0)
+        half = np.full(3, 10.0)
         for p in track["points"]:
             obb = p.get("obb_native")
             if not obb:
@@ -308,8 +346,8 @@ class Review:
                                 [(i, j, k) for i in (0, 1) for j in (0, 1) for k in (0, 1)]])
             m = np.array(p["matrix"])
             c = corners @ m[:3, :3].T + m[:3, 3]
-            half = np.maximum(half, (c.max(0) - c.min(0)) / 2)
-        return (half * (1 + self.margin)).tolist()
+            half = np.maximum(half, np.abs(c - center).max(0))
+        return center.tolist(), (half * (1 + self.margin)).tolist()
 
     # -- showing a track --
 
@@ -331,7 +369,9 @@ class Review:
         set_layout(LAYOUT_ID, timeline_layout_xml([(k, f"T{k} {self.rows[k].tp.get('study_date') or ''}") for k in ks]))
         lm = slicer.app.layoutManager()
         track = self.track
-        half = self.half_extent(track) if track else [60.0, 60.0, 60.0]
+        center, half = self.track_box(track)
+        hot_link([f"T{k}{short}" for k in ks for short, _o in ORIENTATIONS],
+                 [three_d_widget(f"T{k}3D") for k in ks], group=TIMELINE_GROUP)
         for k in ks:
             row = self.rows[k]
             ids = []
@@ -350,17 +390,17 @@ class Review:
             row.show_in(ids)
             if track is None:
                 continue
-            m, c0, node_ids, ref = self.placement(track, k)
+            m, _c0, node_ids, ref = self.placement(track, k)
             row.set_matrix(m)
             row.highlight(set(node_ids))
             row.set_reference(ref)
-            if c0 is None:
+            if center is None:
                 continue
             for short, _o in ORIENTATIONS:
                 w = lm.sliceWidget(f"T{k}{short}")
                 if w is not None:
-                    fit_slice(w.mrmlSliceNode(), c0, half)
-            frame_3d(w3, c0, half)
+                    fit_slice(w.mrmlSliceNode(), center, half)
+            frame_3d(w3, center, half)
             if w3 is not None:
                 point = next((p for p in track["points"] if p["k"] == k), None)
                 text = (f"{track['name']}\nT{k} {row.tp.get('study_date') or ''}: "
@@ -455,18 +495,16 @@ class CrossFade:
         track = r.track
         lm = slicer.app.layoutManager()
         ids = self.view_ids()
-        half = r.half_extent(track) if track else [60.0, 60.0, 60.0]
-        center = None
+        center, half = r.track_box(track)
+        hot_link(self.VIEWS)
         for k in self.ks:
             row = r.rows[k]
             row.show_in(ids)
             if track is not None:
-                m, c0, node_ids, ref = r.placement(track, k)
+                m, _c0, node_ids, ref = r.placement(track, k)
                 row.set_matrix(m)
                 row.highlight(set(node_ids))
                 row.set_reference(ref)
-                if k == self.ks[0] or center is None:
-                    center = c0
         if center is not None:
             for n in self.VIEWS:
                 w = lm.sliceWidget(n)

@@ -198,8 +198,11 @@ The `tracking` column names the regions a series is tracked in (`chest`, `abdome
   first, each named by category, number and neighbour, with the model, the volumes, the change
   and a status strip per time point (● found, ○ resolved, + new).
 - **Timeline** shows one row per time point (axial, sagittal, coronal and 3D), each aligned on
-  the structure beside the selected node. Every row is centred on that node at one common zoom
-  with a 30 % margin, so growth and shrinkage read as a change of size.
+  the structure beside the selected node. Every row is framed on the box around the node's
+  positions at one common zoom with a 30 % margin, so growth and shrinkage read as a change of
+  size.
+  - The rows are hot-linked. Scrolling, panning or zooming one row moves the others while the
+    mouse moves. Shift moves every row's crosshair, and rotating one 3D view rotates them all.
 - **Animate 4-up** cross-fades from each time point to the next.
 
 **Results**

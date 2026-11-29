@@ -1521,18 +1521,33 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         self.assertIn("obb_diameter_mm_2", row)
 
     def test_timeline_layout(self):
-        """One row per time point, four views each, each row its own view group."""
+        """One row per time point, four views each, all hot-linked: scrolling one row's axial view
+        moves the other rows' axial views with it."""
         if slicer.app.layoutManager() is None:
             return
-        review.set_layout(review.LAYOUT_ID, review.timeline_layout_xml([(0, "T0"), (1, "T1"), (3, "T3")]))
+        ks = (0, 1, 3)
+        review.set_layout(review.LAYOUT_ID, review.timeline_layout_xml([(k, f"T{k}") for k in ks]))
         lm = slicer.app.layoutManager()
-        for k in (0, 1, 3):
+        names = [f"T{k}{short}" for k in ks for short, _o in review.ORIENTATIONS]
+        review.hot_link(names, [review.three_d_widget(f"T{k}3D") for k in ks], group=review.TIMELINE_GROUP)
+        for k in ks:
             for short, orientation in review.ORIENTATIONS:
                 w = lm.sliceWidget(f"T{k}{short}")
                 self.assertIsNotNone(w, f"T{k}{short}")
-                self.assertEqual(w.mrmlSliceNode().GetViewGroup(), k + 1)
+                self.assertEqual(w.mrmlSliceNode().GetViewGroup(), review.TIMELINE_GROUP)
                 self.assertEqual(w.mrmlSliceNode().GetOrientation(), orientation)
-            self.assertIsNotNone(review.three_d_widget(f"T{k}3D"))
+                self.assertTrue(w.mrmlSliceCompositeNode().GetLinkedControl())
+                self.assertTrue(w.mrmlSliceCompositeNode().GetHotLinkedControl())
+            w3 = review.three_d_widget(f"T{k}3D")
+            self.assertIsNotNone(w3)
+            self.assertTrue(w3.mrmlViewNode().GetLinkedControl())
+        logic = lm.sliceWidget("T0Ax").sliceLogic()
+        offset = logic.GetSliceOffset() + 7.5
+        logic.StartSliceOffsetInteraction()
+        logic.SetSliceOffset(offset)
+        logic.EndSliceOffsetInteraction()
+        for k in ks[1:]:
+            self.assertAlmostEqual(lm.sliceWidget(f"T{k}Ax").sliceLogic().GetSliceOffset(), offset, places=3)
         lm.setLayout(review.FOUR_UP)
 
     def test_extra_models_are_listed(self):
