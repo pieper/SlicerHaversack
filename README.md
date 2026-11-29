@@ -203,15 +203,24 @@ The `tracking` column names the regions a series is tracked in (`chest`, `abdome
   size.
   - The rows are hot-linked. Scrolling, panning or zooming one row moves the others while the
     mouse moves. Shift moves every row's crosshair, and rotating one 3D view rotates them all.
-- **Animate 4-up** cross-fades from each time point to the next.
+- Every time point is ticked, and loaded, by default. Untick some for taller timeline rows.
+- **Animate 4-up** plays the patient's course: each scan cross-fades into the next, in 2D and in
+  the 3D view, nodes included.
+  - The clock runs at one rate for every interval (**speed**, 10 days/s to 2 years/s, default
+    3 months/s). A year between scans takes twice as long as six months, so change plays at its
+    real pace, only faster.
+  - It pauses briefly at each scan, holds on the last, then cuts back to T0. It never fades
+    backwards through time.
 - **Local align** (on by default) is the LNQ PET/CT viewer's tool, for every time point at once.
   - Press and drag anywhere on a slice view. Every row is aligned on the structure nearest the
     cursor (bone, airway, vessel or organ), with that structure's own rigid fit onto T0.
   - The structure is chosen as in the viewer: by how close its own voxels come, trusted
     structures first (not cut off differently by the two scans' fields of view), and the
     first whose fit converged.
-  - While the button is down, a faint cross marks the point in the other views. When the
-    mouse rests, and on release, every view's plane moves through the point.
+  - While the button is down, an amber cross marks the point in the other views. When the
+    mouse rests, and on release, every view's plane moves through the point. The views of the
+    other orientations are also centred on it (Slicer's centred jump), so the anatomy under the
+    cursor is in view in all of them.
   - On release, each row shows the structure it was aligned on and its fit's RMS, and the
     alignment stays.
   - Shift, Ctrl and Alt drags and double clicks are Slicer's as usual; untick **Local align**
@@ -227,6 +236,12 @@ The `tracking` column names the regions a series is tracked in (`chest`, `abdome
   series are points beside it.
 - Clicking a point loads that series. Clicking a node opens it in Review; Slicer asks once to
   allow the page to run Python.
+- While Review animates a subject, the dashboard follows it to that subject. An amber frame
+  cursor on the subject's charts shows where the animation is, with ticks at the scans it plays
+  through.
+  - Drag the cursor, or grab any empty part of the plot, to scrub. This pauses the animation
+    and shows the course at that day, snapping to a scan when near one.
+  - The header's **Review** controls play and pause (or Space) and set the speed.
 
 ## Settings (Setup → Advanced)
 

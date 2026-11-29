@@ -257,6 +257,7 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         self._tabs.addTab(segmentTab, "Segment")
         self._tabs.addTab(self._buildBatchTab(), "Batch")
         self._review = review.ReviewPanel(self._batchOutput, self._log)
+        self._review.frameListener = self._onReviewFrame
         self._tabs.addTab(self._review.widget, "Review")
         self._tabs.addTab(self._buildResultsTab(), "Results")
         self._tabs.connect("currentChanged(int)", self._onTabChanged)
@@ -1282,6 +1283,8 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
             lay = qt.QVBoxLayout(win)
             lay.setContentsMargins(0, 0, 0, 0)
             self._webWidget = slicer.qSlicerWebWidget()
+            # a freshly loaded page learns where Review's animation is
+            self._webWidget.connect("loadFinished(bool)", lambda ok: self._review.pushFrame() if ok else None)
             lay.addWidget(self._webWidget)
             win.resize(1400, 950)
             self._dashboardWindow = win
@@ -1297,6 +1300,7 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         """One series of the batch, as it was measured: the CT, the nodes in their category colours,
         liver and spleen; the views on its largest node. (The dashboard calls this.)"""
         sdir = Path(self._batchOutput()) / series_folder
+        self._review.dropReview()                     # its nodes go with the scene's
         review.clear_scene()
         volume = slicer.util.loadVolume(str(sdir / "ct.nrrd"))
         volume.SetAttribute(review.TAG, "1")
@@ -1328,6 +1332,24 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
         if largest is not None:
             slicer.modules.markups.logic().JumpSlicesToLocation(*largest[1], True)
         self._status(f"Loaded {series_folder}.")
+
+    # ----- Review's animation, on the dashboard -----
+
+    def _onReviewFrame(self, state):
+        """Move the dashboard's frame cursor to where the animation is."""
+        if self._dashboardWindow is None or not self._dashboardWindow.visible:
+            return
+        self._webWidget.evalJS("window.frameCursor && window.frameCursor(%s);" % json.dumps(state))
+
+    def scrubReview(self, day, phase="move", patient_id=None):
+        """The dashboard's frame cursor: pause the animation and show the course at ``day``."""
+        self._review.scrub(float(day), phase, patient_id)
+
+    def setReviewPlaying(self, playing):
+        self._review.setPlaying(bool(playing))
+
+    def setReviewSpeed(self, days_per_s):
+        self._review.setSpeed(float(days_per_s))
 
     def openReview(self, patient_id, track_id=None, k=None, region=None):
         """The Review tab on one region of a patient (chest or abdomen), and on one of its node

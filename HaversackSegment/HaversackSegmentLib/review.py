@@ -20,6 +20,7 @@ All the data is local: the batch folder's ``ct.nrrd`` and ``nodes-<category>.seg
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,9 @@ SORT_ROLE = qt.Qt.UserRole + 1
 KEY_ROLE = qt.Qt.UserRole + 2
 ORIENTATIONS = (("Ax", "Axial"), ("Sag", "Sagittal"), ("Cor", "Coronal"))
 TIMELINE_GROUP = 1                     # the timeline's view group (the 4-up's views are in group 0)
+SPEEDS = [(10, "10 days/s"), (21, "3 weeks/s"), (45, "6 weeks/s"), (91, "3 months/s"), (182, "6 months/s"),
+          (365, "1 year/s"), (730, "2 years/s")]    # the animation's rates: days of the course per second
+DEFAULT_SPEED = 91
 
 
 # ------------------------------------------------------------------------------------------------
@@ -228,8 +232,9 @@ class Row:
         for seg in self.segmentations():
             seg.GetDisplayNode().SetVisibility(False)
 
-    def highlight(self, node_ids, base=1.0):
-        """The track's nodes opaque, every other node faint."""
+    def highlight(self, node_ids, base=1.0, others_3d=0.15):
+        """The track's nodes opaque, every other node faint (in 3D, ``others_3d``: the 4-up
+        shows them all, as its slice views do)."""
         for seg in self.nodes.values():
             d = seg.GetDisplayNode()
             s = seg.GetSegmentation()
@@ -238,7 +243,7 @@ class Row:
                 on = sid in node_ids
                 d.SetSegmentOpacity2DFill(sid, (0.5 if on else 0.05) * base)
                 d.SetSegmentOpacity2DOutline(sid, (1.0 if on else 0.3) * base)
-                d.SetSegmentOpacity3D(sid, (1.0 if on else 0.15) * base)
+                d.SetSegmentOpacity3D(sid, (1.0 if on else others_3d) * base)
 
     def set_reference(self, name):
         """Show the reference structure (a copy of that one segment, so only it gets a surface)."""
@@ -296,6 +301,7 @@ class Review:
                 self._index[k] = register.sample_index(self.registration(k).get("candidates") or [], "fixed")
 
     def close(self):
+        self.mode = "closed"
         self.fade.stop()
         clear_scene()
         self.rows = {}
@@ -494,7 +500,7 @@ def annotate_3d(widget, text):
         ca = widget.threeDView().cornerAnnotation()
         ca.SetText(vtk.vtkCornerAnnotation.UpperLeft, text)
         ca.GetTextProperty().SetFontSize(12)
-        widget.threeDView().forceRender()
+        widget.threeDView().scheduleRender()
     except Exception:
         pass
 
@@ -506,7 +512,7 @@ def annotate_slice(name, text):
     try:
         ca = w.sliceView().cornerAnnotation()
         ca.SetText(vtk.vtkCornerAnnotation.UpperRight, text)
-        w.sliceView().forceRender()
+        w.sliceView().scheduleRender()
     except Exception:
         pass
 
@@ -524,49 +530,163 @@ def clear_scene():
 
 
 class CrossFade:
-    """The 4-up, fading T<k> into T<k+1>, then T<k+1> into T<k+2>, ... and round again. The CT
-    fades through the slice views' foreground opacity; the nodes fade in 2D and 3D with it."""
+    """The 4-up as a film of the patient's course: a clock in days runs at one rate (days per
+    second) for every interval, so the change between two scans plays out in proportion to the
+    time between them. Between scans T<a> fades into T<b> (the CT through the slice views'
+    foreground opacity, the nodes in 2D and 3D with it); at each scan it pauses briefly; after
+    the last it holds, then cuts to T0 (no fade back through time) and plays on from there.
+
+    ``seek(day)`` sets the clock (the dashboard's cursor), ``on_frame(state)`` reports it."""
 
     VIEWS = ("Red", "Yellow", "Green")
+    DWELL_S = 0.3                               # the pause at each scan
+    END_S = 1.2                                 # the hold on the last scan, before the cut to T0
 
     def __init__(self, review):
         self.review = review
+        # one step at a time: the next is armed once this one has been drawn, so however much a
+        # frame costs to render the interface still gets its turn between frames
         self.timer = qt.QTimer()
-        self.timer.setInterval(40)
+        self.timer.setSingleShot(True)
         self.timer.connect("timeout()", self._tick)
-        self.fade_s = 1.5
-        self.hold_s = 0.7
-        self.k_index, self.t, self.held = 0, 0.0, 0.0
+        self.playing = False
+        self.frame_ms = []                      # what the last steps cost, drawing included
+        self.rate = DEFAULT_SPEED               # days of the patient's course per second
+        self.day = None
+        self.dwell = 0.0
+        self.on_frame = None                    # (state dict) -> None
+        self._notified = 0.0
+        self._pair = None
+        self._weights = {}                      # k -> the nodes' opacity last set
+        self._last_tick = None
+        self._text, self._texted = None, 0.0    # the corner text, and when it was last set
+        self._quieted = None                    # what _quiet turned off while playing
 
     @property
     def ks(self):
         return sorted(self.review.rows)
 
-    def start(self):
+    def days(self):
+        """The loaded time points' days from baseline, in order (the dashboard's x axis)."""
+        out = []
+        for i, k in enumerate(self.ks):
+            d = self.review.rows[k].tp.get("days")
+            out.append(float(d) if d is not None else (out[-1] + 1.0 if out else 0.0))
+        return out
+
+    def state(self):
+        """``(a, b, t)``: the pair the clock is between, and how far."""
+        ks, days = self.ks, self.days()
+        day = days[0] if self.day is None else self.day
+        if day <= days[0]:
+            return ks[0], ks[1], 0.0
+        if day >= days[-1]:
+            return ks[-2], ks[-1], 1.0
+        i = max(j for j in range(len(days) - 1) if days[j] <= day)
+        span = days[i + 1] - days[i]
+        return ks[i], ks[i + 1], (day - days[i]) / span if span > 0 else 1.0
+
+    def start(self, play=True):
         r = self.review
         r.mode = "animate"
         if len(self.ks) < 2:
             r.log("Animate needs at least two time points ticked.")
             return
         set_layout(FOUR_UP)
-        self.k_index, self.t, self.held = 0, 0.0, 0.0
+        self.day, self.dwell = self.days()[0], self.DWELL_S
         self.place()
-        self.timer.start()
+        if play:
+            self._run()
+        self.notify(force=True)
+
+    FRAME_MS = 40                               # the step we aim for
+    GAP_MS = 10                                 # at least this much for the interface between steps
+
+    def _run(self):
+        self._last_tick = None
+        self.playing = True
+        self._quiet(True)
+        self.timer.start(self.FRAME_MS)
 
     def stop(self):
+        self.playing = False
         self.timer.stop()
+        self._quiet(False)
+        self._apply(force_text=True)            # "paused" in the corner
+        self.notify(force=True)
+
+    def play(self, on=True):
+        if not on:
+            self.stop()
+        elif self.review.mode != "animate":
+            self.start()
+        else:
+            self._run()
+            self.notify(force=True)
 
     def toggle(self):
-        if self.timer.isActive():
-            self.timer.stop()
-        else:
-            self.start() if self.review.mode != "animate" else self.timer.start()
+        self.play(not self.playing)
+
+    def seek(self, day):
+        """Pause and show the course at ``day`` (clamped to the loaded scans)."""
+        self.playing = False
+        self.timer.stop()
+        self._quiet(False)
+        days = self.days()
+        self.day = min(max(float(day), days[0]), days[-1])
+        self.dwell = 0.0
+        self._apply(force_text=True)
+        self.notify(force=True)
+
+    @staticmethod
+    def three_d():
+        """The 4-up's own 3D view. (Not ``threeDWidget(0)``: once the timeline has been shown
+        that is one of its rows' views, hidden in the 4-up, and the nodes never appeared.)"""
+        lm = slicer.app.layoutManager()
+        w = three_d_widget("1")
+        if w is not None and w.isVisible():
+            return w
+        return next((lm.threeDWidget(i) for i in range(lm.threeDViewCount) if lm.threeDWidget(i).isVisible()), w)
+
+    def _quiet(self, on):
+        """While it plays, leave out what costs most to draw each frame and adds least to it:
+        Data Probe's layer line in the slice views' corner (it prints the foreground opacity, so
+        its text, font search and all, is new every frame) and the 3D view's depth peeling. Both
+        come back the moment it pauses."""
+        if on and self._quieted is None:
+            q = {}
+            try:
+                sa = slicer.modules.DataProbeInstance.infoWidget.sliceAnnotations
+                q["bottomLeft"] = sa.bottomLeft
+                sa.bottomLeft = 0
+                sa.updateSliceViewFromGUI()
+            except Exception:
+                pass
+            w3 = self.three_d()
+            if w3 is not None:
+                vn = w3.mrmlViewNode()
+                q["peeling"] = (vn, vn.GetUseDepthPeeling())
+                vn.SetUseDepthPeeling(0)
+            self._quieted = q
+        elif not on and self._quieted is not None:
+            q, self._quieted = self._quieted, None
+            if "bottomLeft" in q:
+                try:
+                    sa = slicer.modules.DataProbeInstance.infoWidget.sliceAnnotations
+                    sa.bottomLeft = q["bottomLeft"]
+                    sa.updateSliceViewFromGUI()
+                except Exception:
+                    pass
+            if "peeling" in q:
+                vn, was = q["peeling"]
+                vn.SetUseDepthPeeling(was)
 
     def view_ids(self):
         lm = slicer.app.layoutManager()
         ids = [lm.sliceWidget(n).mrmlSliceNode().GetID() for n in self.VIEWS if lm.sliceWidget(n)]
-        if lm.threeDViewCount:
-            ids.append(lm.threeDWidget(0).mrmlViewNode().GetID())
+        w3 = self.three_d()
+        if w3 is not None:
+            ids.append(w3.mrmlViewNode().GetID())
         return ids
 
     def place(self):
@@ -581,67 +701,144 @@ class CrossFade:
         ids = self.view_ids()
         center, half = r.track_box(track)
         hot_link(self.VIEWS)
+        self._pair, self._weights, self._text = None, {}, None
         for k in self.ks:
             row = r.rows[k]
             row.show_in(ids)
             if track is not None:
                 m, _c0, node_ids, ref = r.placement(track, k)
                 row.set_matrix(m)
-                row.highlight(set(node_ids))
+                row.highlight(set(node_ids), others_3d=0.6)
                 row.set_reference(ref)
+            else:
+                row.highlight(set(), others_3d=0.6)
         if center is not None:
             for n in self.VIEWS:
                 w = lm.sliceWidget(n)
                 if w is not None:
                     fit_slice(w.mrmlSliceNode(), center, half)
-            if lm.threeDViewCount:
-                frame_3d(lm.threeDWidget(0), center, half)
+            frame_3d(self.three_d(), center, half)
         self._apply()
 
-    def _apply(self):
+    def _apply(self, force_text=False):
         with slicer.util.RenderBlocker():        # one render per step of the fade
-            self._apply_step()
+            self._apply_step(force_text)
+        self.notify()
 
-    def _apply_step(self):
+    def _apply_step(self, force_text=False):
         """Show the current pair at the current fraction."""
         r = self.review
         ks = self.ks
         if len(ks) < 2:
             return
-        a, b = ks[self.k_index], ks[(self.k_index + 1) % len(ks)]
+        a, b, t = self.state()
         lm = slicer.app.layoutManager()
         for n in self.VIEWS:
             w = lm.sliceWidget(n)
             if w is None:
                 continue
             comp = w.mrmlSliceCompositeNode()
-            comp.SetBackgroundVolumeID(r.rows[a].volume.GetID())
-            comp.SetForegroundVolumeID(r.rows[b].volume.GetID())
-            comp.SetForegroundOpacity(self.t)
+            if self._pair != (a, b):
+                comp.SetBackgroundVolumeID(r.rows[a].volume.GetID())
+                comp.SetForegroundVolumeID(r.rows[b].volume.GetID())
+            comp.SetForegroundOpacity(t)
         for k, row in r.rows.items():
-            weight = (1 - self.t) if k == a else self.t if k == b else 0.0
+            # in quarters: every change of a segmentation's opacity rebuilds each of its nodes'
+            # pipelines in every view (notes/slicer-inefficiencies.md, 3), so the nodes fade in
+            # steps while the CT fades smoothly
+            weight = round(4 * ((1 - t) if k == a else t if k == b else 0.0)) / 4
+            if self._weights.get(k) == weight:
+                continue
+            self._weights[k] = weight
             for seg in row.segmentations():
                 d = seg.GetDisplayNode()
                 d.SetVisibility(weight > 0.02)
                 d.SetOpacity(max(0.0, min(1.0, weight)))
-        track = r.track
-        text = f"T{a} → T{b}"
-        if track is not None:
-            ml = {p["k"]: p["ml"] for p in track["points"]}
-            text = (f"{track['name']}\nT{a} {r.rows[a].tp.get('study_date')}: {ml.get(a, 0):.2f} mL\n"
-                    f"T{b} {r.rows[b].tp.get('study_date')}: {ml.get(b, 0):.2f} mL\nfade {self.t:.0%}")
-        annotate_slice("Red", text)
+        self._pair = (a, b)
+        date = lambda k: r.rows[k].tp.get("study_date") or ""  # noqa: E731
+        # while it plays the text changes only with the pair: each new text costs a font search
+        # (notes/slicer-inefficiencies.md, 5); the day and the fade are on the dashboard, and
+        # here whenever it is paused
+        still = not self.playing
+        lines = [f"day {self.day:.0f}" if self.day is not None and still else ""]
+        if r.track is not None:
+            ml = {p["k"]: p["ml"] for p in r.track["points"]}
+            lines = [r.track["name"]] + lines
+            lines += [f"T{a} {date(a)}: {ml.get(a, 0):.2f} mL", f"T{b} {date(b)}: {ml.get(b, 0):.2f} mL"]
+        else:
+            lines += [f"T{a} {date(a)} → T{b} {date(b)}"]
+        if still:
+            lines.append(f"fade {round(t * 100)}% · paused")
+        text = "\n".join(x for x in lines if x)
+        # new text is laid out again, font and all: a few times a second is enough while it plays
+        now = time.time()
+        if text != self._text and (force_text or now - self._texted >= 0.25):
+            self._text, self._texted = text, now
+            annotate_slice("Red", text)
 
     def _tick(self):
-        dt = self.timer.interval / 1000.0
-        if self.t < 1.0:
-            self.t = min(1.0, self.t + dt / max(0.1, self.fade_s))
-        else:
-            self.held += dt
-            if self.held >= self.hold_s:
-                self.k_index = (self.k_index + 1) % max(1, len(self.ks) - 1)
-                self.t, self.held = 0.0, 0.0
+        if not self.playing:
+            return
+        start = time.monotonic()
+        self._step(start)
+        # _apply has drawn the frame (leaving the RenderBlocker forces the views' renders), so
+        # this is its real cost; the next step comes when the frame budget is spent, and never
+        # without a gap for the interface
+        spent = (time.monotonic() - start) * 1000
+        self.frame_ms = (self.frame_ms + [spent])[-25:]
+        if self.playing:
+            self.timer.start(int(max(self.GAP_MS, self.FRAME_MS - spent)))
+
+    def _step(self, now):
+        days = self.days()
+        if len(days) < 2:
+            return
+        # the time that really passed, so the course plays at its rate however long a frame
+        # takes to draw (a slow frame is skipped, the pace is kept)
+        dt = self.FRAME_MS / 1000.0 if self._last_tick is None else min(0.25, now - self._last_tick)
+        self._last_tick = now
+        if self.day is None:
+            self.day = days[0]
+        if self.dwell > 0:
+            self.dwell -= dt
+            if self.dwell <= 0 and self.day >= days[-1]:
+                self.day, self.dwell = days[0], self.DWELL_S        # the cut back to T0
+                self._apply()
+            return
+        nxt = next((d for d in days if d > self.day), None)
+        if nxt is None:                                             # already on the last scan
+            self.dwell = self.END_S
+            return
+        self.day = min(nxt, self.day + self.rate * dt)
+        if self.day >= nxt:
+            self.dwell = self.END_S if nxt >= days[-1] else self.DWELL_S
         self._apply()
+
+    # -- reporting (the dashboard's frame cursor) --
+
+    def frame(self, active=True):
+        r = self.review
+        if not active or r.mode != "animate" or len(self.ks) < 2:
+            return {"active": False}
+        a, b, t = self.state()
+        return {"active": True, "pid": r.patient_id, "region": r.region,
+                "day": self.days()[0] if self.day is None else self.day, "a": a, "b": b, "t": t,
+                "playing": bool(self.playing), "rate": self.rate,
+                "speeds": [{"days": d, "label": label} for d, label in SPEEDS],
+                "tps": [{"k": k, "days": d, "date": r.rows[k].tp.get("study_date")} for k, d in zip(self.ks, self.days())]}
+
+    def notify(self, force=False, active=True):
+        """Tell ``on_frame`` where the clock is: at most every 60 ms while it runs."""
+        if self.on_frame is None:
+            return
+        now = time.time()
+        if not force and now - self._notified < 0.06:
+            return
+        self._notified = now
+        try:
+            self.on_frame(self.frame(active))
+        except Exception as exc:                 # the dashboard is a convenience, never a failure
+            print(f"Review: could not update the dashboard: {exc}")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -658,8 +855,8 @@ class LocalAlign:
     so is every view that is not showing the review."""
 
     EVENTS = ("LeftButtonPressEvent", "MouseMoveEvent", "LeftButtonReleaseEvent")
-    COLOR = (1.0, 0.82, 0.5)                   # the PET/CT viewer's aiming colour
-    OPACITY = 0.45
+    COLOR = (1.0, 0.78, 0.25)                  # amber, as the PET/CT viewer's aiming cross
+    OPACITY = 0.8
     GAP = 8                                    # px kept clear around the point
 
     def __init__(self, review, status=lambda text: None):
@@ -804,12 +1001,34 @@ class LocalAlign:
                     self._applied[k] = name
             source = self._down[1] if self._down else None
             if jump:
-                slicer.vtkMRMLSliceNode.JumpAllSlices(slicer.mrmlScene, at[0], at[1], at[2],
-                                                      slicer.vtkMRMLSliceNode.OffsetJumpSlice,
-                                                      source.GetViewGroup() if source else -1, source)
+                self._jump(at, source)
             self._show_crosses(at)
         self._used = used
         self.status(self.describe(used))
+
+    @staticmethod
+    def _jump(at, source):
+        """Every other shown view of the source's group through the point. The same orientation
+        only moves its plane (it already shows the same region: the rows are linked); the
+        others are also centred on it, so the anatomy under the cursor is in view there
+        (Slicer's centred jump)."""
+        lm = slicer.app.layoutManager()
+        group = source.GetViewGroup() if source is not None else None
+        normal = lambda sn: [sn.GetSliceToRAS().GetElement(i, 2) for i in range(3)]  # noqa: E731
+        n0 = normal(source) if source is not None else None
+        for name in lm.sliceViewNames():
+            w = lm.sliceWidget(name)
+            if w is None or not w.isVisible():
+                continue
+            sn = w.mrmlSliceNode()
+            if source is not None and sn.GetID() == source.GetID():
+                continue
+            if group is not None and sn.GetViewGroup() != group:
+                continue
+            if n0 is not None and abs(sum(a * b for a, b in zip(normal(sn), n0))) > 0.999:
+                sn.JumpSliceByOffsetting(at[0], at[1], at[2])
+            else:
+                sn.JumpSliceByCentering(at[0], at[1], at[2])
 
     def _release(self):
         self._timer.stop()
@@ -842,10 +1061,13 @@ class LocalAlign:
         if name not in self._crosses:
             pts, lines = vtk.vtkPoints(), vtk.vtkCellArray()
             far, g = 10000.0, float(self.GAP)
+            # each arm twice, a pixel apart: 2 px wide (wide lines are not available everywhere)
             for x0, y0, x1, y1 in ((-far, 0, -g, 0), (g, 0, far, 0), (0, -far, 0, -g), (0, g, 0, far)):
-                lines.InsertNextCell(2)
-                lines.InsertCellPoint(pts.InsertNextPoint(x0, y0, 0.0))
-                lines.InsertCellPoint(pts.InsertNextPoint(x1, y1, 0.0))
+                for d in (0.0, 1.0):
+                    dx, dy = (0.0, d) if y0 == y1 else (d, 0.0)
+                    lines.InsertNextCell(2)
+                    lines.InsertCellPoint(pts.InsertNextPoint(x0 + dx, y0 + dy, 0.0))
+                    lines.InsertCellPoint(pts.InsertNextPoint(x1 + dx, y1 + dy, 0.0))
             poly = vtk.vtkPolyData()
             poly.SetPoints(pts)
             poly.SetLines(lines)
@@ -928,7 +1150,8 @@ class ReviewPanel:
         lay.addLayout(row)
         self.timepointList = qt.QListWidget()
         self.timepointList.setMaximumHeight(90)
-        self.timepointList.toolTip = "The time points to show as rows (and to animate between)."
+        self.timepointList.toolTip = ("The time points to load: one timeline row each, and the scans the animation "
+                                      "plays through. All are ticked; untick some for taller timeline rows.")
         lay.addWidget(self.timepointList)
         self.patientCombo.connect("currentIndexChanged(int)", lambda _i: self.fillTimepoints())
 
@@ -983,14 +1206,18 @@ class ReviewPanel:
         self.playButton = qt.QPushButton("Pause")
         self.playButton.connect("clicked()", self.onPlay)
         self.speedSlider = qt.QSlider(qt.Qt.Horizontal)
-        self.speedSlider.setRange(2, 50)              # tenths of a second per fade
-        self.speedSlider.setValue(15)
-        self.speedSlider.toolTip = "Seconds per fade."
+        self.speedSlider.setRange(0, len(SPEEDS) - 1)
+        self.speedSlider.setValue([d for d, _l in SPEEDS].index(DEFAULT_SPEED))
+        self.speedSlider.setPageStep(1)
+        self.speedSlider.toolTip = ("How fast the animation runs through the patient's course, the same for every "
+                                    "interval: a year between scans takes twice as long as six months.")
         self.speedSlider.connect("valueChanged(int)", self.onSpeed)
+        self.speedLabel = qt.QLabel(SPEEDS[self.speedSlider.value][1])
         for w_ in (self.timelineButton, self.animateButton, self.playButton):
             modes.addWidget(w_)
-        modes.addWidget(qt.QLabel("fade"))
+        modes.addWidget(qt.QLabel("speed"))
         modes.addWidget(self.speedSlider, 1)
+        modes.addWidget(self.speedLabel)
         lay.addLayout(modes)
         self.alignCheck = qt.QCheckBox("Local align: drag on a slice view")
         self.alignCheck.checked = True
@@ -1007,6 +1234,7 @@ class ReviewPanel:
         self.alignLabel.setStyleSheet("color: gray;")
         lay.addWidget(self.alignLabel)
         self.align = LocalAlign(lambda: self.review, lambda text: setattr(self.alignLabel, "text", text))
+        self.frameListener = None                     # (cross-fade state) -> None: the dashboard
         self._closeTag = slicer.mrmlScene.AddObserver(slicer.mrmlScene.EndCloseEvent, lambda *_: self.onSceneClosed())
         self.info = qt.QLabel("")
         self.info.wordWrap = True
@@ -1064,7 +1292,7 @@ class ReviewPanel:
             return
         data = batch.read_json(batch.tracking_dir(self.out(), pid, region) / "tracks.json") or {}
         tps = data.get("timepoints") or []
-        show = {tp["k"] for tp in tps} if len(tps) <= 6 else {0} | {tp["k"] for tp in tps[-5:]}
+        show = {tp["k"] for tp in tps}               # all of them: untick any to leave it out
         for tp in tps:
             item = qt.QListWidgetItem(f"T{tp['k']}  {tp.get('study_date')}  day {tp.get('days')}  "
                                       f"{tp.get('accession') or ''}  #{tp.get('series_number')} "
@@ -1088,7 +1316,8 @@ class ReviewPanel:
             self.review.close()
         self.review = Review(self.out(), pid, region, self.log)
         self.review.margin = self.marginSpin.value / 100.0
-        self.review.fade.fade_s = self.speedSlider.value / 10.0
+        self.review.fade.rate = SPEEDS[self.speedSlider.value][0]
+        self.review.fade.on_frame = self._frame
         cats = sorted({t["category"] for t in self.review.tracks.values()})
         self.categoryCombo.blockSignals(True)
         self.categoryCombo.clear()
@@ -1151,16 +1380,57 @@ class ReviewPanel:
     def onAnimate(self):
         if self.review:
             self.review.fade.start()
-            self.playButton.text = "Pause"
+            self._syncPlay()
 
     def onPlay(self):
         if self.review:
             self.review.fade.toggle()
-            self.playButton.text = "Pause" if self.review.fade.timer.isActive() else "Play"
+            self._syncPlay()
 
     def onSpeed(self, value):
+        rate, label = SPEEDS[max(0, min(len(SPEEDS) - 1, value))]
+        self.speedLabel.text = label
         if self.review:
-            self.review.fade.fade_s = value / 10.0
+            self.review.fade.rate = rate
+            self.review.fade.notify(force=True)
+
+    def _syncPlay(self):
+        playing = bool(self.review and self.review.fade.playing)
+        self.playButton.text = "Pause" if playing else "Play"
+
+    def _frame(self, state):
+        if self.frameListener is not None:
+            self.frameListener(state)
+
+    # -- driven from the dashboard --
+
+    def scrub(self, day, phase="move", patient_id=None):
+        """The dashboard's frame cursor was grabbed or dragged: pause the animation (starting the
+        4-up if it is not showing yet) and show the course at ``day``."""
+        r = self.review
+        if r is None or not r.rows or (patient_id and patient_id != r.patient_id):
+            return
+        if r.mode != "animate":
+            r.fade.start(play=False)
+        r.fade.seek(day)
+        self._syncPlay()
+
+    def setPlaying(self, on):
+        if self.review is not None:
+            self.review.fade.play(bool(on))
+            self._syncPlay()
+
+    def setSpeed(self, days_per_s):
+        """The nearest of the speeds (the dashboard's select and this slider show the same list)."""
+        i = min(range(len(SPEEDS)), key=lambda j: abs(SPEEDS[j][0] - float(days_per_s)))
+        self.speedSlider.value = i                # onSpeed does the rest
+
+    def pushFrame(self):
+        """Tell the dashboard where the animation is (it asks when it has just loaded)."""
+        if self.review is not None:
+            self.review.fade.notify(force=True)
+        elif self.frameListener is not None:
+            self.frameListener({"active": False})
 
     def onMargin(self, value):
         if self.review:
@@ -1170,11 +1440,18 @@ class ReviewPanel:
 
     def onSceneClosed(self):
         """The scene was closed (File > Close Scene, or a test): the review's nodes are gone."""
+        self.dropReview()
+
+    def dropReview(self):
+        """Forget the review (its nodes are gone, or about to be)."""
         if self.review is not None:
+            self.review.mode = "closed"
             self.review.fade.stop()
             self.review.rows = {}
             self.review = None
         self.alignLabel.text = ""
+        if self.frameListener is not None:
+            self.frameListener({"active": False})
 
     def onAlign(self, on):
         self.align.enabled = bool(on)

@@ -97,8 +97,8 @@ TEMPLATE = r"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>LNQ-CLL batch</title>
 <script>%%ECHARTS%%</script>
 <style>
-  :root { --bg:#ffffff; --fg:#1f2328; --muted:#636c76; --line:#d0d7de; --panel:#f6f8fa; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#1e1e1e; --fg:#e6e6e6; --muted:#a0a0a0; --line:#3a3a3a; --panel:#262626; } }
+  :root { --bg:#ffffff; --fg:#1f2328; --muted:#636c76; --line:#d0d7de; --panel:#f6f8fa; --frame:#c77700; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1e1e1e; --fg:#e6e6e6; --muted:#a0a0a0; --line:#3a3a3a; --panel:#262626; --frame:#ffc233; } }
   body { margin:0; font:13px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color:var(--fg); background:var(--bg); }
   header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
   header h1 { font-size:15px; margin:0 8px 0 0; }
@@ -112,6 +112,10 @@ TEMPLATE = r"""<!DOCTYPE html>
   table { border-collapse:collapse; width:100%; font-size:12px; }
   td, th { border-bottom:1px solid var(--line); padding:3px 6px; text-align:left; }
   th { color:var(--muted); font-weight:600; }
+  [hidden] { display:none !important; }
+  .player { display:inline-flex; gap:8px; align-items:center; padding:2px 8px; border:1px solid var(--line); border-radius:6px; }
+  .player b { color:var(--frame); }
+  button { font:inherit; }
 </style></head>
 <body>
 <header>
@@ -119,10 +123,15 @@ TEMPLATE = r"""<!DOCTYPE html>
   <label>Subject <select id="subject"></select></label>
   <label>Organ model <select id="organModel"></select></label>
   <label>Clinical <select id="clinical"></select></label>
+  <span id="player" class="player" hidden title="Review's 4-up animation of this subject: drag the amber line on the charts to scrub it">
+    <b>Review</b> <span id="frameWho" class="muted"></span>
+    <button id="playBtn" type="button">Pause</button>
+    <label>Speed <select id="speed"></select></label>
+  </span>
 </header>
 <main>
-  <section><h2>Subject over time <span class="muted">· click a point to load that series</span></h2><div id="c1" class="chart"></div></section>
-  <section><h2>The subject's nodes <span class="muted">· click to review the node</span></h2><div id="c2" class="chart"></div></section>
+  <section><h2>Subject over time <span class="muted">· click a point to load that series · drag the amber line to scrub Review's animation</span></h2><div id="c1" class="chart"></div></section>
+  <section><h2>The subject's nodes <span class="muted">· click to review the node · drag the amber line to scrub</span></h2><div id="c2" class="chart"></div></section>
   <section><h2>Cohort: total node volume, % of baseline</h2><div id="c3" class="chart"></div></section>
   <section><h2>Organ models: volume against <span id="refModel"></span></h2><div id="c4" class="chart"></div>
     <table id="dice"></table></section>
@@ -248,13 +257,149 @@ function agreementChart() {
     D.agreement.map(a => `<tr><td>${a.organ}</td><td>${a.a} · ${a.b}</td><td>${a.n}</td><td>${a.mean.toFixed(3)}</td><td>${a.min.toFixed(3)}</td></tr>`).join("");
 }
 
+// ---- Review's animation: the frame cursor ----
+// Slicer reports where the 4-up cross-fade is (window.frameCursor, from the Review tab); the
+// subject's charts draw it as an amber line on their days axis. Dragging the line (or grabbing
+// any empty part of the plot) pauses the animation and scrubs it through the course.
+let frame = {active: false};          // as Slicer last reported it
+let scrub = null;                     // the drag in progress
+const FRAME = getComputedStyle(document.documentElement).getPropertyValue("--frame").trim() || "#c77700";
+const GRID_TOP = 70, GRID_BOTTOM = 40;
+const subjectNow = () => document.getElementById("subject").value;
+const showsFrame = () => frame.active && frame.pid === subjectNow();
+function pairAt(day) {
+  const t = frame.tps;
+  if (day <= t[0].days) return {a: t[0].k, b: t[1].k, t: 0};
+  if (day >= t[t.length - 1].days) return {a: t[t.length - 2].k, b: t[t.length - 1].k, t: 1};
+  let i = 0;
+  while (i < t.length - 2 && t[i + 1].days <= day) i++;
+  const span = t[i + 1].days - t[i].days;
+  return {a: t[i].k, b: t[i + 1].k, t: span > 0 ? (day - t[i].days) / span : 1};
+}
+function frameLabel() {
+  const at = frame.tps.find(p => Math.abs(p.days - frame.day) < 0.5);
+  return `day ${Math.round(frame.day)} · ` + (at ? `T${at.k} ${at.date || ""}` : `T${frame.a} → T${frame.b} ${Math.round(100 * frame.t)}%`);
+}
+function drawFrame(id) {
+  const c = charts[id];
+  if (!c) return;
+  if (!showsFrame()) { c.setOption({graphic: []}, {replaceMerge: ["graphic"]}); return; }
+  const X = d => c.convertToPixel({xAxisIndex: 0}, d);
+  const top = GRID_TOP, bottom = c.getHeight() - GRID_BOTTOM, x = X(frame.day);
+  if (!isFinite(x)) return;
+  const flip = x > c.getWidth() - 170;
+  const els = frame.tps.map(p => ({type: "line", silent: true, z: 100,
+    shape: {x1: X(p.days), y1: top - 8, x2: X(p.days), y2: top}, style: {stroke: FRAME, lineWidth: 2}}));
+  els.push({type: "line", silent: true, z: 100, shape: {x1: x, y1: top - 10, x2: x, y2: bottom},
+            style: {stroke: FRAME, lineWidth: 2.5}});
+  els.push({type: "rect", z: 101, cursor: "ew-resize", shape: {x: x - 8, y: top - 12, width: 16, height: bottom - top + 12},
+            style: {fill: "rgba(0,0,0,0)"}});
+  els.push({type: "text", silent: true, z: 102, x: flip ? x - 7 : x + 7, y: top + 3,
+            style: {text: frameLabel(), fill: FRAME, font: "bold 11px sans-serif",
+                    align: flip ? "right" : "left", verticalAlign: "top", textAlign: flip ? "right" : "left", textVerticalAlign: "top"}});
+  c.setOption({graphic: els}, {replaceMerge: ["graphic"]});
+}
+function drawFrames() { drawFrame("c1"); drawFrame("c2"); }
+function updatePlayer() {
+  const el = document.getElementById("player");
+  el.hidden = !frame.active;
+  if (!frame.active) return;
+  document.getElementById("frameWho").textContent = `${frame.pid} · ${frame.region}`;
+  document.getElementById("playBtn").textContent = frame.playing ? "❚❚ Pause" : "▶ Play";
+  const sel = document.getElementById("speed");
+  const opts = frame.speeds.map(s => `<option value="${s.days}">${s.label}</option>`).join("");
+  if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+  if (document.activeElement !== sel) sel.value = String(frame.rate);
+}
+window.frameCursor = function (f) {
+  if (scrub) return;                                   // the reader's hand wins while dragging
+  const was = frame;
+  frame = f && f.active ? f : {active: false};
+  if (frame.active && (!was.active || was.pid !== frame.pid) && subjects.includes(frame.pid) && subjectNow() !== frame.pid) {
+    document.getElementById("subject").value = frame.pid;    // follow Review to its patient
+    render();
+  } else {
+    drawFrames();
+  }
+  updatePlayer();
+};
+// calls to Slicer while scrubbing: one at a time, the latest position queued
+let inflight = false, queued = null;
+function callSlicer(code) {
+  if (!window.slicerPython) return;
+  inflight = true;
+  let done = false;
+  const finish = () => { if (done) return; done = true; inflight = false;
+                         if (queued) { const q = queued; queued = null; callSlicer(q); } };
+  try { window.slicerPython.evalPython(code, finish); } catch (err) { window.slicerPython.evalPython(code); }
+  setTimeout(finish, 300);                               // in case no answer comes back
+}
+function sendScrub(day, phase) {
+  const code = `slicer.util.getModuleWidget('HaversackSegment').scrubReview(${day.toFixed(2)}, '${phase}', '${esc(frame.pid)}')`;
+  if (inflight) { queued = code; return; }
+  callSlicer(code);
+}
+function scrubTo(px, phase) {
+  const c = scrub.c, tps = frame.tps;
+  let day = c.convertFromPixel({xAxisIndex: 0}, px);
+  for (const p of tps) if (Math.abs(c.convertToPixel({xAxisIndex: 0}, p.days) - px) <= 6) { day = p.days; break; }   // snap to a scan
+  day = Math.min(Math.max(day, tps[0].days), tps[tps.length - 1].days);
+  Object.assign(frame, pairAt(day), {day, playing: false});
+  drawFrames(); updatePlayer();
+  sendScrub(day, phase);
+}
+function beginScrub(c, ev) {
+  const rect = c.getDom().getBoundingClientRect();
+  scrub = {c};
+  const at = e => e.clientX - rect.left;
+  // pointer events where there are any: ECharts listens to those, and a cancelled pointerdown
+  // would stop the mouse events
+  const [MOVE, UP] = window.PointerEvent ? ["pointermove", "pointerup"] : ["mousemove", "mouseup"];
+  const move = e => { scrubTo(at(e), "move"); e.preventDefault(); };
+  const up = e => {
+    document.removeEventListener(MOVE, move, true);
+    document.removeEventListener(UP, up, true);
+    scrubTo(at(e), "end");
+    scrub = null;
+  };
+  document.addEventListener(MOVE, move, true);
+  document.addEventListener(UP, up, true);
+  scrubTo(at(ev), "start");
+}
+function attachScrub(id) {
+  const c = charts[id];
+  if (!c || c.__scrub) return;
+  c.__scrub = true;
+  c.getZr().on("mousedown", e => {
+    if (!showsFrame() || !e.event) return;
+    const near = Math.abs(e.offsetX - c.convertToPixel({xAxisIndex: 0}, frame.day)) <= 8;
+    const empty = !e.target && c.containPixel({gridIndex: 0}, [e.offsetX, e.offsetY]);
+    if (near || empty) beginScrub(c, e.event);
+  });
+}
+document.getElementById("playBtn").addEventListener("click", () => {
+  if (!frame.active) return;
+  frame.playing = !frame.playing;
+  updatePlayer();
+  py(`slicer.util.getModuleWidget('HaversackSegment').setReviewPlaying(${frame.playing ? "True" : "False"})`);
+});
+document.getElementById("speed").addEventListener("change", e =>
+  py(`slicer.util.getModuleWidget('HaversackSegment').setReviewSpeed(${+e.target.value})`));
+document.addEventListener("keydown", e => {             // space: play / pause
+  if (e.key === " " && frame.active && !["SELECT", "INPUT", "BUTTON"].includes(document.activeElement.tagName)) {
+    e.preventDefault(); document.getElementById("playBtn").click();
+  }
+});
+
 function render() {
   const pid = document.getElementById("subject").value;
   subjectChart(pid, document.getElementById("organModel").value, document.getElementById("clinical").value);
   trackChart(pid);
+  attachScrub("c1"); attachScrub("c2");
+  drawFrames();
 }
 render(); cohortChart(); agreementChart();
-window.addEventListener("resize", () => Object.values(charts).forEach(c => c.resize()));
+window.addEventListener("resize", () => { Object.values(charts).forEach(c => c.resize()); drawFrames(); });
 </script>
 </body></html>
 """
