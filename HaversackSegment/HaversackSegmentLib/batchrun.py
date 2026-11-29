@@ -534,7 +534,7 @@ class BatchRun:
         measured = {p.parent.parent.name for p in root.glob("*/*/nodes.csv")}
         if len(measured) < 2:
             return False
-        tracks = tdir / "tracks.json"
+        tracks = tdir / "regions.json"                   # written once every region is tracked
         if not tracks.is_file():
             return True
         newest = max((p.stat().st_mtime for p in root.glob("*/*/nodes.csv")), default=0)

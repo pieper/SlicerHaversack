@@ -5,8 +5,14 @@ segmented, analyzed and measured (and again whenever a new time point arrives):
 
     <env>/bin/python track.py <out> <PatientID> [--workers 8] --json-progress
 
-1. **Time points.** One series per study (``batch.tracking_choice``: the thinnest eligible
-   axial), ordered by study date; the first is the baseline, T0.
+Nodes are tracked region by region (the profile's ``tracking_regions``: chest for mediastinal and
+axillary nodes, abdomen for abdominopelvic and inguinal ones), each in ``tracking/<region>/``,
+because a study is often split into region series and no one series shows every node.
+
+1. **Time points.** Per region, one series per exam day (``batch.region_choice``: the one
+   showing most of the region's landmark anatomy, then the thinnest, from any of that day's
+   studies), in date order; the first is the baseline, T0. The landmarks' volumes per series come from the anatomy model's labels
+   and are kept in ``tracking/landmarks.json``.
 2. **Registration** (register.py) of every later time point onto T0, from the anatomy model's
    labels: a whole-body organ-centroid fit, and a distance-map fit of every structure the two
    studies share. Cached in ``tracking/reg_T<k>_to_T0.json``, keyed by the two series, their
@@ -16,17 +22,20 @@ segmented, analyzed and measured (and again whenever a new time point arrives):
    structure it sits beside (``register.choose_reference``), or the whole-body fit when none fits.
 4. **Matching**, time point by time point in T0's frame. A track's last position is compared with
    the next time point's nodes; the cost is the centroid distance over a gate
-   (``max(gate_min_mm, gate_diameter_factor x the larger OBB diameter)``), less the OBBs' overlap,
-   plus a penalty for a different LNQ category (axillary and inguinal nodes get confused). The
-   assignment is Hungarian. Then: an unclaimed node mostly inside a track's box is a **split**
+   (``max(gate_min_mm, gate_diameter_factor x the larger OBB diameter)``), less the OBBs' overlap
+   (intersection over union, so the small nodes inside a large mass's box do not compete with
+   what is left of the mass), plus a penalty for a different LNQ category (axillary and inguinal
+   nodes get confused). The
+   assignment is Hungarian, where leaving a track unmatched or starting a new one costs
+   ``unmatched_cost`` (0.5) each, so a pair is matched only when it beats both. Then: an unclaimed node mostly inside a track's box is a **split**
    of it; an unmatched track mostly inside a claimed node has **merged**; a track still
    unmatched has **resolved** there (it keeps its position, so it can come back); a node still
    unclaimed starts a **new** track. Sequential and deterministic, so appending a later time point
    never renumbers the earlier tracks.
 
-Writes ``tracking/timepoints.json``, ``tracks.json`` (what the Review tab reads, with each row's
-transform) and ``tracks.csv`` (one row per track and time point). Progress lines are
-``track> {json}`` on stderr.
+Writes, per region, ``tracking/<region>/timepoints.json``, ``tracks.json`` (what the Review tab
+reads, with each row's transform) and ``tracks.csv`` (one row per track and time point), and
+``tracking/regions.json`` for the patient. Progress lines are ``track> {json}`` on stderr.
 """
 from __future__ import annotations
 
@@ -76,19 +85,65 @@ def ready(state, sdir, profile) -> bool:
             and (sdir / "analysis.json").is_file())
 
 
-def timepoints(out, patient_id, profile) -> list:
-    """The patient's time points: per study its tracking series, if it is ready."""
-    series = patient_series(out, patient_id)
-    choice = batch.tracking_choice([dict(st["series"], eligible=True) for _sdir, st in series],
-                                   profile.get("series_rule") or {})
-    tps, base = [], None
+def landmark_volumes(out, patient_id, series, profile, *, workers=1, emit=lambda *a, **kw: None) -> dict:
+    """``{series uid: {structure: mL}}`` from each series' anatomy labels, for choosing the
+    tracking series. Cached in ``tracking/landmarks.json`` by the label file's signature."""
+    tdir = batch.tracking_dir(out, patient_id)
+    path = tdir / "landmarks.json"
+    cache = batch.read_json(path) or {}
+    todo, result = [], {}
+    for sdir, st in series:
+        task = anatomy_task(st, sdir, profile)
+        if task is None:
+            continue
+        f = sdir / batch.task_file(task)
+        key = json.loads(json.dumps(batch.file_signature([f])))
+        uid = st["series"]["series_uid"]
+        hit = cache.get(uid)
+        if hit and hit.get("key") == key:
+            result[uid] = hit["ml"]
+        else:
+            todo.append((uid, str(f), key))
+    if todo:
+        from concurrent.futures import ProcessPoolExecutor
+        emit("progress", stage="landmarks", fraction=0.0, detail=f"{len(todo)} series")
+        with ProcessPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
+            for n, ((uid, _f, key), ml) in enumerate(zip(todo, pool.map(structure_volumes, [t[1] for t in todo]))):
+                cache[uid] = {"key": key, "ml": ml}
+                result[uid] = ml
+                emit("progress", stage="landmarks", fraction=(n + 1) / len(todo), detail=f"{n + 1}/{len(todo)} series")
+        batch.write_json(path, cache)
+    return result
+
+
+def structure_volumes(path) -> dict:
+    """``{structure name: mL}`` of one label file."""
+    labels, aff, names, _img = analyze.read_seg(path)
+    voxel_ml = abs(float(np.linalg.det(aff[:3, :3]))) / 1000.0
+    counts = np.bincount(labels.ravel(), minlength=max(names, default=0) + 1)
+    return {name: round(float(counts[v]) * voxel_ml, 2) for v, name in names.items() if v < len(counts) and counts[v]}
+
+
+def timepoints(out, patient_id, profile, region=None, landmarks=None, series=None) -> list:
+    """The patient's time points in one region: per study its tracking series, if it is ready."""
+    series = series if series is not None else patient_series(out, patient_id)
+    region = region or batch.tracking_regions(profile)[0]
+    landmarks = landmarks or {}
+    cfg = profile.get("tracking_series") or {}
+    choice = batch.region_choice([dict(st["series"], eligible=True,
+                                       landmarks_ml=landmarks.get(st["series"]["series_uid"]))
+                                  for _sdir, st in series],
+                                 region, profile.get("series_rule") or {},
+                                 min_coverage=cfg.get("min_coverage", 0.5), tolerance=cfg.get("coverage_tolerance", 0.1))
+    first = min((st["series"].get("study_date") or "" for _sdir, st in series if st["series"].get("study_date")),
+                default="")                              # the patient's baseline, whatever the region
+    tps = []
     for sdir, st in series:
         s = st["series"]
-        if choice.get(s["study_uid"]) != s["series_uid"] or not ready(st, sdir, profile):
+        if choice.get(batch.visit_key(s)) != s["series_uid"] or not ready(st, sdir, profile):
             continue
-        base = base or s.get("study_date")
-        tps.append({"k": len(tps), "study_uid": s["study_uid"], "study_date": s.get("study_date"),
-                    "days": batch.days_between(base, s.get("study_date") or ""),
+        tps.append({"k": len(tps), "region": region["id"], "study_uid": s["study_uid"], "study_date": s.get("study_date"),
+                    "days": batch.days_between(first, s.get("study_date") or ""),
                     "accession": s.get("accession"), "series_uid": s["series_uid"],
                     "series_number": s.get("series_number"), "series_description": s.get("series_description"),
                     "slice_thickness": s.get("slice_thickness"),
@@ -154,11 +209,15 @@ def inside_fraction(points, obb, tol=0.5) -> float:
     return float(np.mean(np.all((local >= -tol) & (local <= diam + tol), axis=1)))
 
 
-def overlap(a, b, n=8) -> tuple:
-    """``(symmetric, containment)``: the mean and the larger of the two fractions of one box's
-    lattice that lies inside the other."""
+def box_iou(a, b, n=8) -> tuple:
+    """``(intersection over union, containment)`` of two boxes, from the fractions of each one's
+    lattice inside the other. Unlike the symmetric fraction, a small box inside a large one
+    scores its share of the large one's volume, not one half."""
     ab, ba = inside_fraction(lattice(a, n), b), inside_fraction(lattice(b, n), a)
-    return (ab + ba) / 2, max(ab, ba)
+    va, vb = float(np.prod(a[2])), float(np.prod(b[2]))
+    inter = (ab * va + ba * vb) / 2
+    union = va + vb - inter
+    return (inter / union if union > 0 else 0.0), max(ab, ba)
 
 
 # -- registration, cached ------------------------------------------------------------------------
@@ -222,6 +281,7 @@ def match(track_boxes, nodes, params) -> tuple:
     w = params.get("overlap_weight", 1.0)
     lat = params.get("obb_lattice", 8)
     split_at = params.get("split_overlap", 0.3)
+    leave = params.get("unmatched_cost", 0.5)    # for a track left unmatched, and for a node left new
     nt, nn = len(track_boxes), len(nodes)
     BIG = 1e6
     cost = np.full((nt, nn), BIG)
@@ -230,16 +290,24 @@ def match(track_boxes, nodes, params) -> tuple:
         for b, n in enumerate(nodes):
             dist = float(np.linalg.norm(c - n["c0"]))
             gate = max(gate_min, factor * max(float(np.max(obb[2])), float(np.max(n["obb0"][2]))))
-            sym, contain = overlap(obb, n["obb0"], lat) if dist < 2 * gate else (0.0, 0.0)
-            info[(a, b)] = (dist, sym, contain)
-            if dist > gate and sym == 0:
+            iou, contain = box_iou(obb, n["obb0"], lat) if dist < 2 * gate else (0.0, 0.0)
+            info[(a, b)] = (dist, iou, contain)
+            if dist > gate and iou == 0:
                 continue
-            cost[a, b] = dist / gate - w * sym + (penalty if n["category"] != cat else 0.0)
+            cost[a, b] = dist / gate - w * iou + (penalty if n["category"] != cat else 0.0)
     assigned = {}
     if nt and nn:
-        rows, cols = linear_sum_assignment(cost)
+        # every track may stay unmatched and every node may start a new track (at ``leave`` each),
+        # so no pair is forced: without that, a far node only a large mass's gate reaches would
+        # take the mass's track, and the rest of the mass would go to some small node's track
+        full = np.full((nt + nn, nn + nt), BIG)
+        full[:nt, :nn] = cost
+        full[np.arange(nt), nn + np.arange(nt)] = leave
+        full[nt + np.arange(nn), np.arange(nn)] = leave
+        full[nt:, nn:] = 0.0
+        rows, cols = linear_sum_assignment(full)
         for a, b in zip(rows, cols):
-            if cost[a, b] < BIG:
+            if a < nt and b < nn and cost[a, b] < BIG:
                 assigned[int(b)] = (track_boxes[a][0], info[(a, b)][0], info[(a, b)][1])
     claimed_tracks = {v[0] for v in assigned.values()}
     splits, merges = {}, {}
@@ -258,8 +326,9 @@ def match(track_boxes, nodes, params) -> tuple:
     return assigned, splits, merges
 
 
-def build_tracks(tps, nodes_by_k, regs, profile) -> list:
-    """Every track of the patient (see the module docstring)."""
+def build_tracks(tps, nodes_by_k, regs, profile, prefix="N") -> list:
+    """Every track of the patient in one region (see the module docstring), numbered
+    ``<prefix>001``, ``<prefix>002``, ... from the largest baseline node."""
     params_r = profile.get("registration") or {}
     params_m = profile.get("matching") or {}
     tracks = []
@@ -332,7 +401,7 @@ def build_tracks(tps, nodes_by_k, regs, profile) -> list:
             t = new_track(k, n)
             tracks[t]["points"].append(point(k, "new", [n], n["M"], n["ref"], n["rms"]))
     for i, t in enumerate(tracks):
-        t["id"] = f"N{i + 1:03d}"
+        t["id"] = f"{prefix}{i + 1:03d}"
         t.pop("_last", None)
         first, last = t["points"][0]["ml"], t["points"][-1]["ml"]
         t["first_ml"], t["last_ml"] = first, last
@@ -349,42 +418,73 @@ def build_tracks(tps, nodes_by_k, regs, profile) -> list:
 
 
 def track_patient(out, patient_id, profile, *, workers=1, emit=lambda *a, **kw: None) -> dict:
+    """Every region of one patient: ``{"patient_id", "regions": {region id: its result}}``."""
     out = Path(out)
-    tps = timepoints(out, patient_id, profile)
     tdir = batch.tracking_dir(out, patient_id)
+    tdir.mkdir(parents=True, exist_ok=True)
+    for old in ["timepoints.json", "tracks.json", "tracks.csv", *[p.name for p in tdir.glob("reg_T*_to_T0.json")]]:
+        (tdir / old).unlink(missing_ok=True)         # from before tracking went region by region
+    series = patient_series(out, patient_id)
+    landmarks = landmark_volumes(out, patient_id, series, profile, workers=workers, emit=emit)
+    results = {}
+    for region in batch.tracking_regions(profile):
+        results[region["id"]] = track_region(out, patient_id, profile, region, series, landmarks,
+                                             workers=workers, emit=emit)
+    summary = {"schema": batch.SCHEMA, "when": batch.now_iso(), "patient_id": patient_id,
+               "regions": {r: {"timepoints": len(v["timepoints"]), "tracks": len(v["tracks"]),
+                               "series": [tp["series_description"] for tp in v["timepoints"]]}
+                           for r, v in results.items()}}
+    batch.write_json(tdir / "regions.json", summary)
+    return {"patient_id": patient_id, "regions": results}
+
+
+def track_region(out, patient_id, profile, region, series, landmarks, *, workers=1,
+                 emit=lambda *a, **kw: None) -> dict:
+    """One region of one patient: its time points, registrations, nodes and tracks."""
+    rid = region["id"]
+    cats = set(region.get("categories") or [])
+    tps = timepoints(out, patient_id, profile, region, landmarks, series)
+    tdir = batch.tracking_dir(out, patient_id, rid)
+    tdir.mkdir(parents=True, exist_ok=True)
     for tp in tps:
         tp["patient_id"] = patient_id
-    batch.write_json(tdir / "timepoints.json", {"patient_id": patient_id, "timepoints": tps})
+    batch.write_json(tdir / "timepoints.json", {"patient_id": patient_id, "region": rid, "timepoints": tps})
+    keep = {f"reg_T{k}_to_T0.json" for k in range(1, len(tps))}
+    for p in tdir.glob("reg_T*_to_T0.json"):
+        if p.name not in keep:
+            p.unlink()
     regs = {}
     for k in range(1, len(tps)):
-        emit("progress", stage="register", part=k, n_parts=len(tps) - 1, fraction=0.0, detail=f"T{k} onto T0")
+        emit("progress", stage="register", part=k, n_parts=len(tps) - 1, fraction=0.0, detail=f"{rid}: T{k} onto T0")
         regs[k] = registration(out, tdir, tps, k, profile, workers=workers, emit=emit)
-    nodes_by_k = {k: read_nodes(out / tp["series_dir"]) for k, tp in enumerate(tps)}
-    emit("progress", stage="match", fraction=1.0, detail=f"{sum(len(v) for v in nodes_by_k.values())} nodes")
-    tracks = build_tracks(tps, nodes_by_k, regs, profile)
+    nodes_by_k = {k: [n for n in read_nodes(out / tp["series_dir"]) if n["category"] in cats]
+                  for k, tp in enumerate(tps)}
+    emit("progress", stage="match", fraction=1.0, detail=f"{rid}: {sum(len(v) for v in nodes_by_k.values())} nodes")
+    tracks = build_tracks(tps, nodes_by_k, regs, profile, prefix=rid[:1].upper())
     summary = {k: {"global_rms_mm": (r.get("global") or {}).get("rms_mm"),
                    "structures": len(r.get("structures") or {}),
                    "converged": sum(1 for f in (r.get("structures") or {}).values()
                                     if f.get("improvement", 0) >= (profile.get("registration") or {}).get("min_improvement", 0.9))}
                for k, r in regs.items()}
-    result = {"schema": batch.SCHEMA, "when": batch.now_iso(), "patient_id": patient_id,
-              "timepoints": tps, "registrations": summary, "tracks": tracks}
+    result = {"schema": batch.SCHEMA, "when": batch.now_iso(), "patient_id": patient_id, "region": rid,
+              "categories": sorted(cats), "timepoints": tps, "registrations": summary, "tracks": tracks}
     batch.write_json(tdir / "tracks.json", result)
     rows = []
     for t in tracks:
         for p in t["points"]:
             tp = tps[p["k"]]
-            row = {"patient_id": patient_id, "track_id": t["id"], "name": t["name"], "category": t["category"],
-                   "model": t["model"], "adjacent": t["adjacent"], "k": p["k"], "study_date": tp["study_date"],
-                   "days_from_baseline": tp["days"], "accession": tp["accession"], "series_uid": tp["series_uid"],
+            row = {"patient_id": patient_id, "region": rid, "track_id": t["id"], "name": t["name"],
+                   "category": t["category"], "model": t["model"], "adjacent": t["adjacent"], "k": p["k"],
+                   "study_date": tp["study_date"], "days_from_baseline": tp["days"], "accession": tp["accession"],
+                   "series_uid": tp["series_uid"], "series_description": tp["series_description"],
                    "status": p["status"], "nodes": " ".join(p["nodes"]), "ml": p["ml"],
                    "reference": p["reference"], "reference_rms_mm": p["reference_rms_mm"],
                    "match_mm": p.get("match_mm", ""), "overlap": p.get("overlap", "")}
             for key in ("centroid_native", "centroid_t0"):
-                for s, v in zip("ras", p.get(key) or []):
-                    row[f"{key}_{s}"] = round(v, 2)
+                for s_, v in zip("ras", p.get(key) or []):
+                    row[f"{key}_{s_}"] = round(v, 2)
             rows.append(row)
-    batch.write_csv(tdir / "tracks.csv", rows, ["patient_id", "track_id"])
+    batch.write_csv(tdir / "tracks.csv", rows, ["patient_id", "region", "track_id"])
     return result
 
 
@@ -409,9 +509,10 @@ def main(argv=None) -> int:
         emit("error", message=str(exc))
         print(f"track: {exc}", file=sys.stderr)
         return 1
-    emit("done", timepoints=len(result["timepoints"]), tracks=len(result["tracks"]),
+    regions = result["regions"]
+    emit("done", regions={r: {"timepoints": len(v["timepoints"]), "tracks": len(v["tracks"])} for r, v in regions.items()},
          seconds=round(time.time() - t0, 1))
-    print(batch.tracking_dir(args.out, args.patient_id) / "tracks.json")
+    print(batch.tracking_dir(args.out, args.patient_id) / "regions.json")
     return 0
 
 

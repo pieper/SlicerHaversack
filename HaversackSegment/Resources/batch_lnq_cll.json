@@ -35,6 +35,14 @@
     "sharp_kernel_pattern": "LUNG|BONE|SHARP"
   },
   "nodes": {"min_node_ml": 0.05, "shell_mm": 3.0, "search_mm": 30.0},
+  "tracking_regions": [
+    {"id": "chest", "categories": ["mediastinal", "axillary"],
+     "landmarks": ["lung_upper_lobe_left", "lung_lower_lobe_left", "lung_upper_lobe_right",
+                   "lung_middle_lobe_right", "lung_lower_lobe_right", "heart", "scapula_left", "scapula_right"]},
+    {"id": "abdomen", "categories": ["abdominopelvic", "inguinal"], "organs": true,
+     "landmarks": ["liver", "kidney_left", "kidney_right", "hip_left", "hip_right", "sacrum"]}
+  ],
+  "tracking_series": {"min_coverage": 0.5, "coverage_tolerance": 0.1},
   "registration": {
     "global_structures": ["kidney_left", "kidney_right", "lung_upper_lobe_left", "lung_lower_lobe_left",
                           "lung_upper_lobe_right", "lung_middle_lobe_right", "lung_lower_lobe_right",
@@ -56,6 +64,7 @@
     "category_penalty": 0.5,
     "overlap_weight": 1.0,
     "split_overlap": 0.3,
+    "unmatched_cost": 0.5,
     "obb_lattice": 8
   }
 }

@@ -122,13 +122,16 @@ def test_tracking_follows_nodes_through_time(tmp_path):
     for sdir in (t0, t1):
         analyze.analyze_series(sdir, PROFILE)
         segment_statistics(sdir)
-    first = track.track_patient(tmp_path, "P1", PROFILE)
+    first = track.track_patient(tmp_path, "P1", PROFILE)["regions"]["chest"]     # mediastinal nodes
     assert [tp["series_uid"] for tp in first["timepoints"]] == ["se-1", "se-2"]
     ids_before = {t["id"]: t["adjacent"] for t in first["tracks"]}
+    assert all(i.startswith("C") for i in ids_before)
 
     analyze.analyze_series(t2, PROFILE)                     # the next export arrives
     segment_statistics(t2)
-    res = track.track_patient(tmp_path, "P1", PROFILE)
+    both = track.track_patient(tmp_path, "P1", PROFILE)["regions"]
+    assert both["abdomen"]["tracks"] == [] and len(both["abdomen"]["timepoints"]) == 3   # no abdominal nodes
+    res = both["chest"]
     assert [tp["days"] for tp in res["timepoints"]] == [0, 181, 365]
     tracks = {t["adjacent"]: t for t in res["tracks"]}
     assert {t["id"]: t["adjacent"] for t in res["tracks"] if t["created_at"] == 0} == ids_before
@@ -149,12 +152,20 @@ def test_tracking_follows_nodes_through_time(tmp_path):
     new = [t for t in res["tracks"] if t["created_at"] == 2]
     assert len(new) == 1 and new[0]["statuses"] == "+" and "new at T2" in new[0]["name"]
 
-    rows = batch.read_csv(batch.tracking_dir(tmp_path, "P1") / "tracks.csv")
-    assert len(rows) == 3 + 3 + 3 + 1
-    assert (batch.tracking_dir(tmp_path, "P1") / "reg_T2_to_T0.json").is_file()
+    rows = batch.read_csv(batch.tracking_dir(tmp_path, "P1", "chest") / "tracks.csv")
+    assert len(rows) == 3 + 3 + 3 + 1 and {r["region"] for r in rows} == {"chest"}
+    assert (batch.tracking_dir(tmp_path, "P1", "chest") / "reg_T2_to_T0.json").is_file()
+    assert (batch.tracking_dir(tmp_path, "P1") / "regions.json").is_file()
+    landmarks = batch.read_json(batch.tracking_dir(tmp_path, "P1") / "landmarks.json")
+    assert landmarks["se-1"]["ml"]["heart"] == pytest.approx(12 * 12 * 12 * 8 / 1000, abs=0.01)
+
+    batch.rebuild_summaries(tmp_path, PROFILE)
+    series = batch.read_csv(tmp_path / "summary_series.csv")
+    assert {r["tracking"] for r in series} == {"abdomen chest"}
+    assert len(batch.read_csv(tmp_path / "summary_tracks.csv")) == len(rows)
 
     # nothing changed: the registrations come from the cache
-    reg = batch.tracking_dir(tmp_path, "P1") / "reg_T1_to_T0.json"
+    reg = batch.tracking_dir(tmp_path, "P1", "chest") / "reg_T1_to_T0.json"
     before = reg.stat().st_mtime_ns
     track.track_patient(tmp_path, "P1", PROFILE)
     assert reg.stat().st_mtime_ns == before
@@ -163,8 +174,24 @@ def test_tracking_follows_nodes_through_time(tmp_path):
 def test_obb_overlap():
     a = (np.zeros(3), np.eye(3), np.array([10.0, 10, 10]))
     b = (np.array([5.0, 0, 0]), np.eye(3), np.array([10.0, 10, 10]))
-    sym, contain = track.overlap(a, b)
-    assert sym == pytest.approx(0.5, abs=0.07) and contain == pytest.approx(0.5, abs=0.07)
+    iou, contain = track.box_iou(a, b)
+    assert iou == pytest.approx(1 / 3, abs=0.07) and contain == pytest.approx(0.5, abs=0.07)
     inner = (np.array([2.0, 2, 2]), np.eye(3), np.array([3.0, 3, 3]))
-    sym, contain = track.overlap(a, inner)
-    assert contain == pytest.approx(1.0) and sym < 0.6
+    iou, contain = track.box_iou(a, inner)
+    assert contain == pytest.approx(1.0) and iou < 0.06                # not one half
+
+
+def test_a_shrinking_mass_keeps_its_track_among_the_small_nodes_in_its_box():
+    """A 2 L conglomerate shrinks to 0.7 L; small nodes sit inside its box at both time points.
+    The mass's track must take what is left of the mass, not a 1 mL node beside it."""
+    def node(c, d, cat="abdominopelvic", ml=1.0):
+        c, d = np.array(c, float), np.array(d, float)
+        return {"id": str(c), "category": cat, "ml": ml, "c0": c, "obb0": (c - d / 2, np.eye(3), d)}
+    mass0 = node([0, 0, 0], [175, 220, 330], ml=2158)
+    small0 = [node([-60, 40, 10], [12, 12, 12]), node([60, 30, -20], [10, 10, 10]), node([20, -50, 60], [8, 8, 8])]
+    mass1 = node([8, -8, 12], [133, 167, 252], ml=732)
+    small1 = [node([-55, 38, 15], [10, 10, 10]), node([30, 60, -100], [9, 9, 9])]
+    tracks = [(i, n["c0"], n["obb0"], n["category"]) for i, n in enumerate([mass0] + small0)]
+    assigned, _splits, _merges = track.match(tracks, [mass1] + small1, track.batch.load_profile()["matching"])
+    assert assigned[0][0] == 0                                # the mass's track has the mass
+    assert assigned[1][0] == 1                                # the small node 7 mm away is its own

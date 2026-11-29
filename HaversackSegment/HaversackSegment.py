@@ -1329,17 +1329,18 @@ class HaversackSegmentWidget(ScriptedLoadableModuleWidget):
             slicer.modules.markups.logic().JumpSlicesToLocation(*largest[1], True)
         self._status(f"Loaded {series_folder}.")
 
-    def openReview(self, patient_id, track_id=None, k=None):
-        """The Review tab on a patient, and on one of their node tracks. (The dashboard calls this.)"""
+    def openReview(self, patient_id, track_id=None, k=None, region=None):
+        """The Review tab on one region of a patient (chest or abdomen), and on one of its node
+        tracks. (The dashboard calls this.)"""
         self._tabs.setCurrentIndex(next(i for i in range(self._tabs.count) if self._tabs.tabText(i) == "Review"))
         panel = self._review
         panel.refreshPatients()
-        i = next((i for i in range(panel.patientCombo.count) if panel.patientCombo.itemData(i) == patient_id), -1)
+        i = panel.find(patient_id, region, track_id)
         if i < 0:
             self._status(f"No tracks for {patient_id} yet.")
             return
         panel.patientCombo.setCurrentIndex(i)
-        if panel.review is None or panel.review.patient_id != patient_id:
+        if panel.review is None or (panel.review.patient_id, panel.review.region) != panel.entry():
             panel.onLoad()
         if track_id:
             panel.select(track_id)

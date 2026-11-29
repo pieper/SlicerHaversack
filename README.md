@@ -165,16 +165,24 @@ For every eligible axial CT series (thin and 5 mm alike), in patient and study-d
    The results go to `stats.csv` and `nodes.csv`.
    - **Feret diameter:** per node only. ITK compares every pair of boundary voxels, which takes
      hours for a liver on a 1 mm series.
-5. **Track.** When a patient's series change, `track.py` runs:
-   - **Time points:** the thinnest series of each study, the earliest study as baseline (T0).
+5. **Track.** When a patient's series change, `track.py` runs, region by region: **chest**
+   (mediastinal and axillary nodes) and **abdomen** (abdominopelvic and inguinal). An exam is
+   often split into region series, sometimes exported as one study per region on the same day,
+   and no one series shows every node.
+   - **Time points:** one per exam day and region. The series is the one showing most of the
+     region's landmarks (lungs, heart and scapulae; liver, kidneys and pelvis), then the
+     thinnest. Each landmark's volume is compared with the most the patient shows in any series.
+     A day where no series covers half the region has no time point there. The earliest exam is
+     the baseline (T0).
    - **Registration**, rigid, ported from LNQ-PETCT. Each later time point gets a whole-body fit
      from organ centroids, plus a signed-distance-map fit of every TotalSegmentator structure the
      two studies share.
    - **Following nodes:** each node is mapped into T0's frame with the fit of the structure it
      sits beside, then matched time point to time point by centroid and oriented bounding box.
      Nodes can split, merge, resolve or appear.
-   - **Outputs:** `tracking/tracks.json` and `tracks.csv`. The fits are cached in
-     `tracking/reg_T<k>_to_T0.json`.
+   - **Outputs:** `tracking/<region>/tracks.json` and `tracks.csv`, the fits cached beside them
+     in `reg_T<k>_to_T0.json`. Track IDs start with the region's letter (`C001`, `A001`). The
+     landmark volumes are cached in `tracking/landmarks.json`.
 
 A multi-day run keeps the Mac awake (`caffeinate`) while it runs. The summaries are rebuilt after
 every series:
@@ -183,10 +191,12 @@ every series:
 - `summary_long.csv` and `subjects/<id>/<id>.csv`: every measurement row.
 - `summary_nodes.csv`, `summary_tracks.csv`, `agreement.csv`.
 
+The `tracking` column names the regions a series is tracked in (`chest`, `abdomen`, or both).
+
 **Review**
-- Pick a patient and click **Load**. Their nodes are listed largest first, each named by
-  category, number and neighbour, with the model, the volumes, the change and a status strip per
-  time point (● found, ○ resolved, + new).
+- Pick a patient's region (chest or abdomen) and click **Load**. Its nodes are listed largest
+  first, each named by category, number and neighbour, with the model, the volumes, the change
+  and a status strip per time point (● found, ○ resolved, + new).
 - **Timeline** shows one row per time point (axial, sagittal, coronal and 3D), each aligned on
   the structure beside the selected node. Every row is centred on that node at one common zoom
   with a 30 % margin, so growth and shrinkage read as a change of size.
@@ -196,7 +206,8 @@ every series:
 - Point it at the clinical CSV (any accession-number column) and click **Rebuild summaries**.
 - **Open dashboard** writes `dashboard.html` into the output folder and shows it: a subject over
   time (nodes, organs, a clinical column), their nodes' tracks, the cohort, and organ-model
-  agreement.
+  agreement. Each category's line follows the series its region is tracked on. The other
+  series are points beside it.
 - Clicking a point loads that series. Clicking a node opens it in Review; Slicer asks once to
   allow the page to run Python.
 

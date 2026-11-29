@@ -74,7 +74,7 @@ class TestSeriesRule:
         ok, reasons, _ = batch.classify_series(tags(series_description=description, image_type=image_type), RULE)
         assert ok, reasons
 
-    def test_the_thinnest_soft_tissue_series_is_tracked(self):
+    def test_without_landmarks_the_thinnest_soft_tissue_series_is_tracked(self):
         s = [dict(study_uid="st", series_uid="5mm", slice_thickness="5", n_instances=80, series_number=2,
                   eligible=True),
              dict(study_uid="st", series_uid="1mm-lung", slice_thickness="1", kernel="B70f LUNG", n_instances=400,
@@ -83,7 +83,33 @@ class TestSeriesRule:
                   series_number=3, eligible=True),
              dict(study_uid="st", series_uid="0.6-scout", slice_thickness="0.6", eligible=False),
              dict(study_uid="st2", series_uid="other", slice_thickness="3", eligible=True)]
-        assert batch.tracking_choice(s, RULE) == {"st": "1mm", "st2": "other"}
+        assert batch.region_choice(s, {"id": "all", "landmarks": []}, RULE) == {"st": "1mm", "st2": "other"}
+
+    def test_each_region_is_tracked_on_the_series_that_shows_it(self):
+        # a study split by region: neck thins (the thinnest), a chest series, an abdomen-pelvis
+        # 5 mm; later a 1 mm abdomen-pelvis beside the 5 mm, and a study with no pelvis at all
+        chest = {"id": "chest", "landmarks": ["lung_upper_lobe_left", "heart", "scapula_left"]}
+        abdomen = {"id": "abdomen", "landmarks": ["liver", "kidney_left", "hip_left"]}
+        def ser(study, uid, mm, **ml):
+            return dict(study_uid=study, series_uid=uid, slice_thickness=mm, n_instances=300, eligible=True,
+                        landmarks_ml=ml)
+        s = [ser("s1", "neck", "1.25", lung_upper_lobe_left=300, scapula_left=150),
+             ser("s1", "chest", "2.5", lung_upper_lobe_left=1500, heart=600, scapula_left=160, liver=900),
+             ser("s1", "abdpel5", "5", lung_upper_lobe_left=100, heart=150, liver=1800, kidney_left=170, hip_left=600),
+             ser("s2", "abdpel1", "1", liver=1700, kidney_left=165, hip_left=590),
+             ser("s2", "abdpel5b", "5", liver=1750, kidney_left=170, hip_left=600),
+             ser("s3", "chestonly", "1", lung_upper_lobe_left=1480, heart=590, scapula_left=158, liver=500)]
+        assert batch.region_choice(s, chest, RULE) == {"s1": "chest", "s3": "chestonly"}
+        assert batch.region_choice(s, abdomen, RULE) == {"s1": "abdpel5", "s2": "abdpel1"}
+        # one exam day exported as a study per region (neck, chest, abdomen-pelvis): one time point
+        day = [dict(x, study_uid=f"{x['study_uid']}-{x['series_uid']}", study_date="20200101") for x in s[:3]]
+        assert batch.region_choice(day, chest, RULE) == {"20200101": "chest"}
+        assert batch.region_choice(day, abdomen, RULE) == {"20200101": "abdpel5"}
+        profile = {"categories": {"mediastinal": {}, "abdominopelvic": {}},
+                   "tracking_regions": [dict(chest, categories=["mediastinal"]),
+                                        dict(abdomen, categories=["abdominopelvic"])]}
+        assert batch.region_of(profile) == {"mediastinal": "chest", "abdominopelvic": "abdomen"}
+        assert batch.tracking_dir("/o", "P1", "chest").parts[-3:] == ("P1", "tracking", "chest")
 
 
 REC = {"patient_id": "LNQ 001/x", "study_uid": "1.2.3", "study_date": "20220715", "accession": "A12345",

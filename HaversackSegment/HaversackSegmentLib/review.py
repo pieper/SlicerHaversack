@@ -1,6 +1,8 @@
 """The Review tab: one patient's lymph nodes, node by node, through their time points.
 
-- **The track table** lists what ``track.py`` found (``tracking/tracks.json``), largest first:
+- **The track table** lists what ``track.py`` found for one region of the patient (chest or
+  abdomen, ``tracking/<region>/tracks.json``; each region is tracked on its own series), largest
+  first:
   each node's name (category, number, the structure beside it), the model that found it, its
   volume at the first and last time point and at its largest, the change, and a status strip per
   time point (● found, ○ resolved, + new, ⑂ split, ⋈ merged).
@@ -133,13 +135,13 @@ def matrix4(m) -> vtk.vtkMatrix4x4:
 
 
 def patients(out) -> list:
-    """Patients with tracks: ``[(patient id, n timepoints, n tracks)]``."""
+    """Patients' tracked regions: ``[(patient id, region, n timepoints, n tracks)]``."""
     found = []
     root = Path(out) / "subjects"
-    for p in sorted(root.glob("*/tracking/tracks.json")) if root.is_dir() else []:
+    for p in sorted(root.glob("*/tracking/*/tracks.json")) if root.is_dir() else []:
         t = batch.read_json(p) or {}
-        found.append((t.get("patient_id") or p.parent.parent.name, len(t.get("timepoints") or []),
-                      len(t.get("tracks") or [])))
+        found.append((t.get("patient_id") or p.parent.parent.parent.name, t.get("region") or p.parent.name,
+                      len(t.get("timepoints") or []), len(t.get("tracks") or [])))
     return found
 
 
@@ -147,7 +149,7 @@ class Row:
     """One time point in the scene: its CT, its node segmentations, the reference structure (for
     3D), and the transform that puts it in the baseline's frame."""
 
-    def __init__(self, out, tp):
+    def __init__(self, out, tp, categories=None):
         self.tp, self.k = tp, tp["k"]
         sdir = Path(out) / tp["series_dir"]
         label = f"T{self.k} {tp.get('study_date') or ''}"
@@ -162,6 +164,8 @@ class Row:
         self.volume.SetAndObserveTransformNodeID(self.transform.GetID())
         self.nodes = {}                              # category -> segmentation node
         for cat in sorted(p.name[len("nodes-"):-len(".seg.nrrd")] for p in sdir.glob("nodes-*.seg.nrrd")):
+            if categories and cat not in categories:     # another region's nodes
+                continue
             seg = slicer.util.loadSegmentation(str(sdir / batch.nodes_file(cat)))
             seg.SetName(f"{label} {cat} nodes")
             seg.SetAttribute(TAG, "1")
@@ -234,9 +238,10 @@ class Row:
 class Review:
     """A patient's rows and the selected track; the timeline and the animation."""
 
-    def __init__(self, out, patient_id, log=print):
-        self.out, self.patient_id, self.log = Path(out), patient_id, log
-        self.data = batch.read_json(batch.tracking_dir(out, patient_id) / "tracks.json") or {}
+    def __init__(self, out, patient_id, region, log=print):
+        self.out, self.patient_id, self.region, self.log = Path(out), patient_id, region, log
+        self.tdir = batch.tracking_dir(out, patient_id, region)
+        self.data = batch.read_json(self.tdir / "tracks.json") or {}
         self.tps = self.data.get("timepoints") or []
         self.tracks = {t["id"]: t for t in self.data.get("tracks") or []}
         self.rows = {}
@@ -254,7 +259,7 @@ class Review:
         for tp in self.tps:
             if tp["k"] in ks:
                 progress(f"loading T{tp['k']} ({tp.get('study_date')})…")
-                self.rows[tp["k"]] = Row(self.out, tp)
+                self.rows[tp["k"]] = Row(self.out, tp, self.data.get("categories"))
                 slicer.app.processEvents()
 
     def close(self):
@@ -266,7 +271,7 @@ class Review:
 
     def registration(self, k):
         if k not in self._regs:
-            self._regs[k] = batch.read_json(batch.tracking_dir(self.out, self.patient_id) / f"reg_T{k}_to_T0.json") or {}
+            self._regs[k] = batch.read_json(self.tdir / f"reg_T{k}_to_T0.json") or {}
         return self._regs[k]
 
     def placement(self, track, k):
@@ -532,7 +537,9 @@ class ReviewPanel:
         lay = qt.QVBoxLayout(self.widget)
         row = qt.QHBoxLayout()
         self.patientCombo = qt.QComboBox()
-        self.patientCombo.toolTip = "Patients the batch has tracked (two or more measured time points)."
+        self.patientCombo.toolTip = ("Patients the batch has tracked (two or more measured time points), region by "
+                                     "region: each region is tracked on the series that shows it best.")
+        self._entries = []                            # (patient id, region) per combo item
         refresh = qt.QPushButton("Refresh")
         refresh.connect("clicked()", self.refreshPatients)
         self.loadButton = qt.QPushButton("Load")
@@ -624,28 +631,52 @@ class ReviewPanel:
             self.info.text = "Set the batch's output folder on the Batch tab first."
             return
         found = patients(out)
-        for pid, n_tp, n_tracks in found:
-            self.patientCombo.addItem(f"{pid}  ({n_tp} time points, {n_tracks} tracks)", pid)
+        self._entries = []
+        for pid, region, n_tp, n_tracks in found:
+            self.patientCombo.addItem(f"{pid} · {region}  ({n_tp} time points, {n_tracks} tracks)", pid)
+            self._entries.append((pid, region))
         i = self.patientCombo.findText(current)
         if i >= 0:
             self.patientCombo.setCurrentIndex(i)
         self.info.text = "" if found else "No tracked patients yet: the batch tracks a patient once two studies are measured."
         self.fillTimepoints()
 
+    def entry(self):
+        i = self.patientCombo.currentIndex
+        return self._entries[i] if 0 <= i < len(self._entries) else (None, None)
+
     def patientId(self):
-        return self.patientCombo.itemData(self.patientCombo.currentIndex) if self.patientCombo.count else None
+        return self.entry()[0]
+
+    def regionId(self):
+        return self.entry()[1]
+
+    def find(self, patient_id, region=None, track_id=None) -> int:
+        """The combo index of a patient's region: the one named, else the one holding the track,
+        else the first."""
+        rows = [i for i, (p, _r) in enumerate(self._entries) if p == patient_id]
+        for i in rows:
+            if region and self._entries[i][1] == region:
+                return i
+        if track_id:
+            for i in rows:
+                data = batch.read_json(batch.tracking_dir(self.out(), patient_id, self._entries[i][1]) / "tracks.json") or {}
+                if any(t.get("id") == track_id for t in data.get("tracks") or []):
+                    return i
+        return rows[0] if rows else -1
 
     def fillTimepoints(self):
         self.timepointList.clear()
-        pid = self.patientId()
+        pid, region = self.entry()
         if not pid:
             return
-        data = batch.read_json(batch.tracking_dir(self.out(), pid) / "tracks.json") or {}
+        data = batch.read_json(batch.tracking_dir(self.out(), pid, region) / "tracks.json") or {}
         tps = data.get("timepoints") or []
         show = {tp["k"] for tp in tps} if len(tps) <= 6 else {0} | {tp["k"] for tp in tps[-5:]}
         for tp in tps:
             item = qt.QListWidgetItem(f"T{tp['k']}  {tp.get('study_date')}  day {tp.get('days')}  "
-                                      f"{tp.get('accession') or ''}  {tp.get('series_description') or ''}")
+                                      f"{tp.get('accession') or ''}  #{tp.get('series_number')} "
+                                      f"{tp.get('series_description') or ''} ({tp.get('slice_thickness')} mm)")
             item.setFlags(item.flags() | qt.Qt.ItemIsUserCheckable)
             item.setCheckState(qt.Qt.Checked if tp["k"] in show else qt.Qt.Unchecked)
             item.setData(qt.Qt.UserRole, tp["k"])
@@ -658,12 +689,12 @@ class ReviewPanel:
     # -- tracks --
 
     def onLoad(self):
-        pid = self.patientId()
+        pid, region = self.entry()
         if not pid:
             return
         if self.review is not None:
             self.review.close()
-        self.review = Review(self.out(), pid, self.log)
+        self.review = Review(self.out(), pid, region, self.log)
         self.review.margin = self.marginSpin.value / 100.0
         self.review.fade.fade_s = self.speedSlider.value / 10.0
         cats = sorted({t["category"] for t in self.review.tracks.values()})
@@ -675,7 +706,7 @@ class ReviewPanel:
         self.categoryCombo.blockSignals(False)
         self.review.load(self.checkedKs(), progress=lambda text: setattr(self.info, "text", text))
         regs = self.review.data.get("registrations") or {}
-        self.info.text = (f"{pid}: {len(self.review.tps)} time points, {len(self.review.tracks)} tracks. "
+        self.info.text = (f"{pid} · {region}: {len(self.review.tps)} time points, {len(self.review.tracks)} tracks. "
                           + " ".join(f"T{k}: {r.get('converged')}/{r.get('structures')} structures fitted"
                                      for k, r in sorted(regs.items(), key=lambda kv: int(kv[0]))))
         self.fillTracks()

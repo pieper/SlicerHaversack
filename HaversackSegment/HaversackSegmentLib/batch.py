@@ -182,24 +182,71 @@ def _float(value, default=None):
         return default
 
 
-def tracking_choice(series: list, rule: dict) -> dict:
-    """The series each study is tracked on: ``{study_uid: series_uid}``.
+def tracking_regions(profile) -> list:
+    """The regions nodes are tracked in, each on its own series per study (``tracking_regions``
+    in the profile): ``[{"id", "categories", "landmarks", "organs"}]``. A profile without them
+    tracks every category together, on the thinnest series."""
+    regions = profile.get("tracking_regions")
+    if regions:
+        return regions
+    return [{"id": "all", "categories": list(profile.get("categories") or {}), "landmarks": [], "organs": True}]
 
-    The thinnest eligible axial series, so the node outlines are as fine as the study allows;
-    a sharp (lung/bone) kernel only when nothing else is that thin; then the most slices, then
+
+def region_of(profile) -> dict:
+    """``{category: region id}``."""
+    return {c: r["id"] for r in tracking_regions(profile) for c in r.get("categories") or []}
+
+
+def visit_key(series: dict) -> str:
+    """The time point a series belongs to: its study date. An exam here is often exported as
+    several studies on one day, one accession per region (neck, chest, abdomen-pelvis); a time
+    point is the day, not the study."""
+    return str(series.get("study_date") or series.get("study_uid") or "")
+
+
+def region_choice(series: list, region: dict, rule: dict, min_coverage=0.5, tolerance=0.1) -> dict:
+    """The series each visit (``visit_key``: the study date) is tracked on in one region:
+    ``{visit: series_uid}``.
+
+    Exams here are often split by region (neck thins, chest 2.5 mm, abdomen-pelvis 5 mm, even as
+    separate studies on one day), so the thinnest series is often a neck scan. What counts first is how much of the region a series
+    shows: for each of the region's landmark structures (lungs, heart and scapulae; liver,
+    kidneys and pelvis), its volume in the series (``landmarks_ml``) as a fraction of the most the
+    patient shows anywhere, averaged. A visit whose best series covers less than ``min_coverage``
+    of the region has no time point in it. Among the series within ``tolerance`` of the visit's
+    best coverage: the thinnest, a soft kernel before a sharp (lung/bone) one, the most slices,
     the lowest series number. Every eligible series is still segmented and measured."""
     sharp = re.compile(rule.get("sharp_kernel_pattern") or "LUNG|BONE|SHARP", re.I)
-    best = {}
+    landmarks = list(region.get("landmarks") or [])
+    series = [s for s in series if s.get("eligible", True)]
+    most = {l: max((_float((s.get("landmarks_ml") or {}).get(l), 0.0) for s in series), default=0.0)
+            for l in landmarks}
+    used = [l for l in landmarks if most[l] > 0]
+
+    def coverage(s):
+        if not landmarks:
+            return 1.0
+        if not used:
+            return 0.0
+        ml = s.get("landmarks_ml") or {}
+        return sum(min(1.0, _float(ml.get(l), 0.0) / most[l]) for l in used) / len(used)
+
+    by_visit = {}
     for s in series:
-        if not s.get("eligible"):
+        by_visit.setdefault(visit_key(s), []).append((coverage(s), s))
+    out = {}
+    for visit, scored in by_visit.items():
+        best = max(c for c, _s in scored)
+        if best < (min_coverage if landmarks else 0.0):
             continue
-        thickness = _float(s.get("slice_thickness"), 99.0)
-        is_sharp = bool(sharp.search(f"{s.get('kernel') or ''} {s.get('series_description') or ''}"))
-        key = (thickness, is_sharp, -int(s.get("n_instances") or 0), _float(s.get("series_number"), 9999.0))
-        uid = s["study_uid"]
-        if uid not in best or key < best[uid][0]:
-            best[uid] = (key, s["series_uid"])
-    return {study: v[1] for study, v in best.items()}
+
+        def key(cs):
+            c, s = cs
+            is_sharp = bool(sharp.search(f"{s.get('kernel') or ''} {s.get('series_description') or ''}"))
+            return (_float(s.get("slice_thickness"), 99.0), is_sharp, -int(s.get("n_instances") or 0),
+                    _float(s.get("series_number"), 9999.0))
+        out[visit] = min((cs for cs in scored if cs[0] >= best - tolerance), key=key)[1]["series_uid"]
+    return out
 
 
 # ------------------------------------------------------------------------------------------------
@@ -235,8 +282,10 @@ def series_dir(out, rec: dict) -> Path:
     return subject_dir(out, rec.get("patient_id")) / study_dir_name(rec) / series_dir_name(rec)
 
 
-def tracking_dir(out, patient_id) -> Path:
-    return subject_dir(out, patient_id) / "tracking"
+def tracking_dir(out, patient_id, region=None) -> Path:
+    """The patient's tracking folder, or one region's inside it."""
+    d = subject_dir(out, patient_id) / "tracking"
+    return d / safe_name(region) if region else d
 
 
 # ------------------------------------------------------------------------------------------------
@@ -450,7 +499,17 @@ def series_columns(series: dict, tracking=False) -> dict:
             "series_number": series.get("series_number"),
             "series_description": series.get("series_description"),
             "slice_thickness": series.get("slice_thickness"), "kernel": series.get("kernel"),
-            "tracking": int(bool(tracking))}
+            "tracking": tracking_text(tracking)}
+
+
+def tracking_text(tracking) -> str:
+    """The regions a series is tracked in, as the ``tracking`` column: ``"abdomen chest"``, or
+    ``""`` when it is not a tracking series."""
+    if isinstance(tracking, str):
+        return tracking
+    if isinstance(tracking, bool) or tracking is None:
+        return "1" if tracking else ""
+    return " ".join(sorted(tracking))
 
 
 def write_csv(path, rows, first=()):
@@ -633,32 +692,36 @@ def rebuild_summaries(out, profile, clinical=None) -> dict:
     - ``summary_series.csv``: one wide row per series (``series_summary_row``), with the clinical
       sheet's columns joined on accession number when ``clinical`` is given;
     - ``agreement.csv``: liver and spleen Dice between organ models, per series;
-    - ``summary_tracks.csv``: every subject's node tracks (track.py).
+    - ``summary_tracks.csv``: every subject's node tracks (track.py), region by region.
+
+    The ``tracking`` column names the regions a series is tracked in (``"abdomen chest"``).
     """
     out = Path(out)
     states = list(iter_series(out))
     base = baselines(states)
     clin, problems = read_clinical(clinical) if clinical else ({}, [])
-    tracked = set()
+    tracked = {}                                         # series uid -> the regions it is tracked in
     for pid in base:
-        tp = read_json(tracking_dir(out, pid) / "timepoints.json") or {}
-        tracked |= {t.get("series_uid") for t in tp.get("timepoints", [])}
+        for region in tracking_regions(profile):
+            tp = read_json(tracking_dir(out, pid, region["id"]) / "timepoints.json") or {}
+            for t in tp.get("timepoints", []):
+                tracked.setdefault(t.get("series_uid"), set()).add(region["id"])
     by_subject, long_rows, node_rows, series_rows, agreement_rows = {}, [], [], [], []
     for sdir, st in states:
         s = st["series"]
         if not st.get("eligible") or not st.get("models"):
             continue
         days = days_between(base.get(s["patient_id"], ""), s.get("study_date") or "")
-        is_tracking = s["series_uid"] in tracked
+        is_tracking = tracking_text(tracked.get(s["series_uid"], set()))
         stats = read_csv(sdir / "stats.csv")
         for r in stats:
             r["days_from_baseline"] = days
-            r["tracking"] = int(is_tracking)
+            r["tracking"] = is_tracking
         long_rows += stats
         by_subject.setdefault(s["patient_id"], []).extend(stats)
         for r in read_csv(sdir / "nodes.csv"):
             r["days_from_baseline"] = days
-            r["tracking"] = int(is_tracking)
+            r["tracking"] = is_tracking
             node_rows.append(r)
         analysis = read_json(sdir / "analysis.json") or {}
         row = series_summary_row(st, stats, analysis, profile, is_tracking)
@@ -676,9 +739,10 @@ def rebuild_summaries(out, profile, clinical=None) -> dict:
     write_csv(out / "agreement.csv", agreement_rows, BASE_COLUMNS)
     track_rows = []
     for pid in sorted(base):
-        track_rows += read_csv(tracking_dir(out, pid) / "tracks.csv")
-    write_csv(out / "summary_tracks.csv", track_rows, ["patient_id", "track_id"])
+        for region in tracking_regions(profile):
+            track_rows += read_csv(tracking_dir(out, pid, region["id"]) / "tracks.csv")
+    write_csv(out / "summary_tracks.csv", track_rows, ["patient_id", "region", "track_id"])
     return {"series": len(series_rows), "subjects": len(by_subject), "nodes": len(node_rows),
-            "tracks": len({(r.get("patient_id"), r.get("track_id")) for r in track_rows}),
+            "tracks": len({(r.get("patient_id"), r.get("region"), r.get("track_id")) for r in track_rows}),
             "clinical_matched": sum(1 for r in series_rows if any(k.startswith("clin_") for k in r)),
             "problems": problems}

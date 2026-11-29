@@ -6,8 +6,10 @@ the page's data (patient IDs, dates, accession numbers) never leaves the machine
 
 - **A subject over time**: node volume per LNQ category and in total, liver and spleen for a
   chosen organ model on a second axis, and a chosen clinical column (iwCLL SPD, % change, ...)
-  on a third. Tracking series are lines; the study's other series (thin or 5 mm) are points
-  beside them. A click loads that series in Slicer.
+  on a third. Each category's line follows the series its region (chest or abdomen) is tracked
+  on; the study's other series (thin or 5 mm, other regions) are points beside them. The total
+  adds each category from its own region's series, at the studies where every region was
+  tracked. A click loads that series in Slicer.
 - **The subject's nodes**: each tracked node's volume over time. A click opens the Review tab
   on that node at that time point.
 - **The cohort**: every subject's total node volume as a percentage of baseline.
@@ -43,7 +45,9 @@ def build_data(out, profile) -> dict:
     tracks = batch.read_csv(out / "summary_tracks.csv")
     agreement = batch.read_csv(out / "agreement.csv")
     cats = list(profile["categories"])
-    organ_tasks = [m["task"] for m in batch.organ_models(profile)]
+    organ_tasks = [m["task"] for m in batch.organ_models(profile)
+                   if any(_num(r.get(f"{o}_ml__{batch.task_slug(m['task'])}")) is not None
+                          for r in series for o in profile["organs"])] or [m["task"] for m in batch.organ_models(profile)]
     clin = sorted({k for r in series for k in r if k.startswith("clin_")
                    and sum(1 for x in series if _num(x.get(k)) is not None) >= 2})
     rows = []
@@ -51,7 +55,7 @@ def build_data(out, profile) -> dict:
         row = {k: r.get(k) for k in ("patient_id", "study_date", "accession", "series_number", "series_description",
                                      "slice_thickness", "series_folder")}
         row["days"] = _num(r.get("days_from_baseline"))
-        row["tracking"] = r.get("tracking") == "1"
+        row["tracking"] = (r.get("tracking") or "").split()        # the regions it is tracked in
         row["cats"] = {c: _num(r.get(f"{c}_ml")) for c in cats}
         row["fov"] = {c: r.get(f"{c}_region_in_fov") for c in cats}
         row["total"] = _num(r.get("total_node_ml"))
@@ -62,9 +66,9 @@ def build_data(out, profile) -> dict:
         rows.append(row)
     tr = {}
     for r in tracks:
-        key = (r["patient_id"], r["track_id"])
-        t = tr.setdefault(key, {"patient_id": r["patient_id"], "track_id": r["track_id"], "name": r.get("name"),
-                                "category": r.get("category"), "points": []})
+        key = (r["patient_id"], r.get("region"), r["track_id"])
+        t = tr.setdefault(key, {"patient_id": r["patient_id"], "region": r.get("region"), "track_id": r["track_id"],
+                                "name": r.get("name"), "category": r.get("category"), "points": []})
         t["points"].append({"k": int(r.get("k") or 0), "days": _num(r.get("days_from_baseline")),
                             "ml": _num(r.get("ml")) or 0.0, "status": r.get("status")})
     pairs = {}
@@ -72,7 +76,10 @@ def build_data(out, profile) -> dict:
         d = _num(a.get("dice"))
         if d is not None:
             pairs.setdefault((a["organ"], a["model_a"], a["model_b"]), []).append(d)
+    regions = batch.tracking_regions(profile)
     return {"generated": batch.now_iso(), "categories": cats,
+            "region_of": batch.region_of(profile), "regions": [r["id"] for r in regions],
+            "organ_region": next((r["id"] for r in regions if r.get("organs")), regions[0]["id"]),
             "colors": {c: "rgb(%d,%d,%d)" % tuple(profile["categories"][c]["color"]) for c in cats},
             "organs": profile["organs"], "organ_tasks": organ_tasks, "clinical": clin,
             "series": rows, "tracks": list(tr.values()),
@@ -130,7 +137,21 @@ function py(code) { if (window.slicerPython) window.slicerPython.evalPython(code
 const esc = s => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 const subjects = [...new Set(D.series.map(r => r.patient_id))].sort();
 document.getElementById("meta").textContent =
-  `${subjects.length} subjects · ${D.series.length} series · ${new Set(D.tracks.map(t => t.patient_id + t.track_id)).size} node tracks · ${D.generated}`;
+  `${subjects.length} subjects · ${D.series.length} series · ${D.tracks.length} node tracks · ${D.generated}`;
+const inRegion = (r, region) => r.tracking.includes(region);
+// per study (day): each category from its own region's tracking series, and their sum where every
+// region the subject is tracked in has a series that day
+function studyTotals(rows) {
+  const byDay = new Map();
+  for (const c of D.categories) for (const r of rows.filter(r => inRegion(r, D.region_of[c]))) {
+    const d = byDay.get(r.days) || {days: r.days, row: r, cats: {}, regions: new Set()};
+    d.cats[c] = r.cats[c]; d.regions.add(D.region_of[c]); byDay.set(r.days, d);
+  }
+  const tracked = new Set([...byDay.values()].flatMap(d => [...d.regions]));
+  return [...byDay.values()].sort((a, b) => a.days - b.days)
+    .filter(d => [...tracked].every(g => d.regions.has(g)))
+    .map(d => ({days: d.days, row: d.row, total: Object.values(d.cats).filter(v => v !== null).reduce((a, b) => a + b, 0)}));
+}
 function fill(id, items, labels) {
   const el = document.getElementById(id);
   el.innerHTML = items.map((v, i) => `<option value="${v}">${labels ? labels[i] : v}</option>`).join("");
@@ -142,20 +163,19 @@ fill("clinical", ["", ...D.clinical], ["none", ...D.clinical.map(c => c.slice(5)
 
 function subjectChart(pid, organTask, clin) {
   const rows = D.series.filter(r => r.patient_id === pid && r.days !== null).sort((a, b) => a.days - b.days);
-  const track = rows.filter(r => r.tracking);
-  const other = rows.filter(r => !r.tracking);
   const series = [];
   for (const c of D.categories) {
+    const g = D.region_of[c];
     series.push({name: c, type: "line", yAxisIndex: 0, symbolSize: 7, color: D.colors[c],
-                 data: track.map(r => ({value: [r.days, r.cats[c]], row: r}))});
+                 data: rows.filter(r => inRegion(r, g)).map(r => ({value: [r.days, r.cats[c]], row: r}))});
     series.push({name: c, type: "scatter", yAxisIndex: 0, symbol: "diamond", symbolSize: 6, color: D.colors[c],
-                 itemStyle: {opacity: 0.5}, data: other.map(r => ({value: [r.days, r.cats[c]], row: r}))});
+                 itemStyle: {opacity: 0.5}, data: rows.filter(r => !inRegion(r, g)).map(r => ({value: [r.days, r.cats[c]], row: r}))});
   }
   series.push({name: "total nodes", type: "line", yAxisIndex: 0, lineStyle: {width: 3}, color: dark ? "#ddd" : "#333",
-               data: track.map(r => ({value: [r.days, r.total], row: r}))});
+               data: studyTotals(rows).map(d => ({value: [d.days, d.total], row: d.row}))});
   for (const o of D.organs) {
     series.push({name: o, type: "line", yAxisIndex: 1, lineStyle: {type: "dashed"},
-                 data: track.map(r => ({value: [r.days, (r.organs[organTask] || {})[o]], row: r}))});
+                 data: rows.filter(r => inRegion(r, D.organ_region)).map(r => ({value: [r.days, (r.organs[organTask] || {})[o]], row: r}))});
   }
   if (clin) series.push({name: clin.slice(5), type: "line", yAxisIndex: 2, step: "end", lineStyle: {type: "dotted", width: 2},
                          data: rows.filter(r => r.clin[clin] !== null).map(r => ({value: [r.days, r.clin[clin]], row: r}))});
@@ -180,24 +200,24 @@ function trackChart(pid) {
     .sort((a, b) => Math.max(...b.points.map(p => p.ml)) - Math.max(...a.points.map(p => p.ml))).slice(0, 25);
   const c = chart("c2");
   c.setOption({
-    tooltip: {trigger: "item", formatter: p => `${p.seriesName}<br>T${p.data.k} day ${p.value[0]}: ${(+p.value[1]).toFixed(2)} mL (${p.data.status})`},
+    tooltip: {trigger: "item", formatter: p => `${p.seriesName}<br>${p.data.region} T${p.data.k} day ${p.value[0]}: ${(+p.value[1]).toFixed(2)} mL (${p.data.status})`},
     legend: {type: "scroll", top: 0},
     grid: {left: 56, right: 20, top: 70, bottom: 40},
     xAxis: {type: "value", name: "days from baseline", nameLocation: "middle", nameGap: 26},
     yAxis: {type: "value", name: "node mL"},
     series: ts.map(t => ({name: `${t.track_id} ${t.name}`, type: "line", color: D.colors[t.category],
       symbol: "circle", symbolSize: 6, lineStyle: {opacity: 0.8},
-      data: t.points.map(p => ({value: [p.days, p.ml], k: p.k, status: p.status, track: t.track_id}))}))}, true);
+      data: t.points.map(p => ({value: [p.days, p.ml], k: p.k, status: p.status, track: t.track_id, region: t.region}))}))}, true);
   c.off("click");
-  c.on("click", p => py(`slicer.util.getModuleWidget('HaversackSegment').openReview('${esc(pid)}', '${esc(p.data.track)}', ${p.data.k})`));
+  c.on("click", p => py(`slicer.util.getModuleWidget('HaversackSegment').openReview('${esc(pid)}', '${esc(p.data.track)}', ${p.data.k}, '${esc(p.data.region)}')`));
 }
 
 function cohortChart() {
   const series = subjects.map(pid => {
-    const rows = D.series.filter(r => r.patient_id === pid && r.tracking && r.total !== null).sort((a, b) => a.days - b.days);
-    const base = rows.length ? rows[0].total : null;
+    const totals = studyTotals(D.series.filter(r => r.patient_id === pid && r.days !== null));
+    const base = totals.length ? totals[0].total : null;
     return {name: pid, type: "line", symbolSize: 5, lineStyle: {width: 1.5, opacity: 0.7},
-            data: base ? rows.map(r => [r.days, 100 * r.total / base]) : []};
+            data: base ? totals.map(d => [d.days, 100 * d.total / base]) : []};
   });
   const c = chart("c3");
   c.setOption({tooltip: {trigger: "item", formatter: p => `${p.seriesName}<br>day ${p.value[0]}: ${p.value[1].toFixed(0)} %`},
