@@ -25,10 +25,11 @@ because a study is often split into region series and no one series shows every 
    (``max(gate_min_mm, gate_diameter_factor x the larger OBB diameter)``), less the OBBs' overlap
    (intersection over union, so the small nodes inside a large mass's box do not compete with
    what is left of the mass), plus a penalty for a different LNQ category (axillary and inguinal
-   nodes get confused). The
-   assignment is Hungarian, where leaving a track unmatched or starting a new one costs
-   ``unmatched_cost`` (0.5) each, so a pair is matched only when it beats both. Then: an unclaimed node mostly inside a track's box is a **split**
-   of it; an unmatched track mostly inside a claimed node has **merged**; a track still
+   nodes get confused). The assignment is Hungarian, where leaving a track unmatched or starting
+   a new one costs ``unmatched_cost`` (0.5) each, so a pair is matched only when it beats both.
+   Then: an unclaimed node mostly inside a track's box is a **split** of it; an unmatched track
+   mostly inside a claimed node has **merged** into that node's track (``merged_into``; its own
+   volume there is 0, so nothing is counted twice, and it keeps its last position); a track still
    unmatched has **resolved** there (it keeps its position, so it can come back); a node still
    unclaimed starts a **new** track. Sequential and deterministic, so appending a later time point
    never renumbers the earlier tracks.
@@ -380,12 +381,20 @@ def build_tracks(tps, nodes_by_k, regs, profile, prefix="N") -> list:
             members[ti]["status"] = "split"
         for ti, b in merges.items():
             members[ti] = {"nodes": [nodes[b]], "dist": float(np.linalg.norm(tracks[ti]["_last"][0] - nodes[b]["c0"])),
-                           "ovl": None, "status": "merged"}
+                           "ovl": None, "status": "merged", "into": assigned[b][0]}
         for ti, t in enumerate(tracks):
             if t["created_at"] >= k:
                 continue
             mem = members.get(ti)
-            if mem:
+            if mem and mem["status"] == "merged":
+                # its volume is the absorbing track's now: none of its own (so it is not counted
+                # twice), and it keeps its own last position, so it can be found again if it
+                # separates, and does not take on the large node's gate
+                big = mem["nodes"][0]
+                p = point(k, "merged", mem["nodes"], big["M"], big["ref"], big["rms"], mem["dist"])
+                p["ml"], p["_into"] = 0.0, mem["into"]
+                t["points"].append(p)
+            elif mem:
                 big = max(mem["nodes"], key=lambda n: n["ml"])
                 t["points"].append(point(k, mem["status"], mem["nodes"], big["M"], big["ref"], big["rms"],
                                          mem["dist"], mem["ovl"]))
@@ -403,6 +412,10 @@ def build_tracks(tps, nodes_by_k, regs, profile, prefix="N") -> list:
     for i, t in enumerate(tracks):
         t["id"] = f"{prefix}{i + 1:03d}"
         t.pop("_last", None)
+    for t in tracks:
+        for p in t["points"]:
+            if "_into" in p:
+                p["merged_into"] = tracks[p.pop("_into")]["id"]
         first, last = t["points"][0]["ml"], t["points"][-1]["ml"]
         t["first_ml"], t["last_ml"] = first, last
         t["max_ml"] = max(p["ml"] for p in t["points"])
@@ -479,7 +492,8 @@ def track_region(out, patient_id, profile, region, series, landmarks, *, workers
                    "series_uid": tp["series_uid"], "series_description": tp["series_description"],
                    "status": p["status"], "nodes": " ".join(p["nodes"]), "ml": p["ml"],
                    "reference": p["reference"], "reference_rms_mm": p["reference_rms_mm"],
-                   "match_mm": p.get("match_mm", ""), "overlap": p.get("overlap", "")}
+                   "match_mm": p.get("match_mm", ""), "overlap": p.get("overlap", ""),
+                   "merged_into": p.get("merged_into", "")}
             for key in ("centroid_native", "centroid_t0"):
                 for s_, v in zip("ras", p.get(key) or []):
                     row[f"{key}_{s_}"] = round(v, 2)

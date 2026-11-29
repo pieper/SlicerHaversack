@@ -195,3 +195,20 @@ def test_a_shrinking_mass_keeps_its_track_among_the_small_nodes_in_its_box():
     assigned, _splits, _merges = track.match(tracks, [mass1] + small1, track.batch.load_profile()["matching"])
     assert assigned[0][0] == 0                                # the mass's track has the mass
     assert assigned[1][0] == 1                                # the small node 7 mm away is its own
+
+
+def test_a_node_that_merges_into_a_mass_is_not_counted_twice():
+    def node(nid, c, d, ml):
+        c, d = np.array(c, float), np.array(d, float)
+        return {"id": nid, "category": "abdominopelvic", "model": "m", "segment": nid, "ml": ml, "centroid": c,
+                "obb": (c - d / 2, np.eye(3), d)}
+    tps = [{"k": 0}, {"k": 1}, {"k": 2}]
+    nodes = {0: [node("mass", [0, 0, 0], [60, 60, 60], 50.0), node("small", [20, 0, 0], [6, 6, 6], 0.1)],
+             1: [node("mass", [2, 0, 0], [70, 70, 70], 80.0)],                    # the mass grew over it
+             2: [node("mass", [0, 0, 0], [50, 50, 50], 30.0), node("small", [20, 0, 0], [6, 6, 6], 0.1)]}
+    tracks = {t["segment"]: t for t in track.build_tracks(tps, nodes, {}, batch.load_profile(), prefix="A")}
+    mass, small = tracks["mass"], tracks["small"]
+    assert [p["ml"] for p in mass["points"]] == [50.0, 80.0, 30.0]
+    merged = small["points"][1]
+    assert merged["status"] == "merged" and merged["ml"] == 0 and merged["merged_into"] == mass["id"]
+    assert small["points"][2]["status"] == "matched"            # found again where it was
