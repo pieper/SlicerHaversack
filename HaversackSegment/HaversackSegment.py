@@ -1512,6 +1512,9 @@ class HaversackSegmentTest(ScriptedLoadableModuleTest):
         for key in ("centroid_ras", "obb_origin_ras", "obb_diameter_mm", "obb_direction_ras_x", "feret_diameter_mm",
                     "elongation", "flatness", "roundness", "surface_area_mm2", "principal_moments"):
             self.assertIn(key, stats["mediastinal-01"])
+        without = batchrun.segment_statistics(seg, volume, ["mediastinal-01"], feret=False)["mediastinal-01"]
+        self.assertNotIn("feret_diameter_mm", without)
+        self.assertIn("obb_diameter_mm", without)
         row = batch.flatten_stats(stats["mediastinal-02"])
         self.assertIn("centroid_ras_s", row)
         self.assertIn("obb_diameter_mm_2", row)

@@ -163,6 +163,8 @@ For every eligible axial CT series (thin and 5 mm alike), in patient and study-d
 4. **Measure.** Slicer's Segment Statistics runs with every label-map measurement and the default
    intensity ones. It measures each category, liver and spleen per organ model, and every node.
    The results go to `stats.csv` and `nodes.csv`.
+   - **Feret diameter:** per node only. ITK compares every pair of boundary voxels, which takes
+     hours for a liver on a 1 mm series.
 5. **Track.** When a patient's series change, `track.py` runs:
    - **Time points:** the thinnest series of each study, the earliest study as baseline (T0).
    - **Registration**, rigid, ported from LNQ-PETCT. Each later time point gets a whole-body fit

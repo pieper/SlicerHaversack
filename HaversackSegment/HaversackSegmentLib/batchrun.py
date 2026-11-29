@@ -168,11 +168,15 @@ def _plain(v):
         return v
 
 
-def segment_statistics(seg, volume, segment_ids) -> dict:
+def segment_statistics(seg, volume, segment_ids, feret=True) -> dict:
     """Segment Statistics for ``segment_ids`` of ``seg``: every label-map measurement (volume,
     centroid, Feret diameter, surface area, roundness, flatness, elongation, oriented bounding
     box, principal moments and axes) and, with ``volume``, the default intensity ones (as
-    ``hu_*``). ``{segment id: {key: value}}``."""
+    ``hu_*``). ``{segment id: {key: value}}``.
+
+    ``feret=False`` leaves out the Feret diameter. ITK finds it by comparing every pair of
+    boundary voxels: seconds for a node, but minutes for a liver on a 5 mm series and hours on a
+    1 mm one."""
     import SegmentStatistics
     logic = SegmentStatistics.SegmentStatisticsLogic()
     pn = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScriptedModuleNode", "_HaversackSegmentStatistics")
@@ -183,7 +187,8 @@ def segment_statistics(seg, volume, segment_ids) -> dict:
         pn.SetParameter("visibleSegmentsOnly", "False")
         for plugin in logic.plugins:
             name = plugin.__class__.__name__
-            want = {"LabelmapSegmentStatisticsPlugin": plugin.keys,
+            want = {"LabelmapSegmentStatisticsPlugin": [k for k in plugin.keys
+                                                        if feret or k != "feret_diameter_mm"],
                     "ScalarVolumeSegmentStatisticsPlugin": plugin.defaultKeys if volume is not None else []
                     }.get(name, [])
             pn.SetParameter(name + ".enabled", str(bool(want)))
@@ -240,7 +245,7 @@ def measure_series(sdir, state, profile, volume) -> tuple:
                         wanted[sid] = (m["category"], name)
                 elif name.lower() in profile["organs"]:
                     wanted[sid] = (name.lower(), name)
-            stats = segment_statistics(seg, volume, list(wanted))
+            stats = segment_statistics(seg, volume, list(wanted), feret=False)   # whole organs, categories
             for sid, (structure, name) in wanted.items():
                 rows.append({**base, "model": task, "role": m["role"], "structure": structure, "segment": name,
                              **batch.flatten_stats(stats.get(sid, {}))})

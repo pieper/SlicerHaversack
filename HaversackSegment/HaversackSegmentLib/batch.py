@@ -571,41 +571,52 @@ def baselines(states) -> dict:
 
 
 def series_summary_row(state: dict, stats_rows: list, analysis: dict, profile: dict, tracking=False) -> dict:
-    """One wide row per series: node volume per category (Segment Statistics), node counts and
-    the largest node (analysis), liver and spleen per organ model, their overlap with the nodes,
-    and what the scan covers."""
+    """One wide row per series: node volume per category, node counts and the largest node
+    (analysis), liver and spleen per organ model, their overlap with the nodes, and what the scan
+    covers.
+
+    Volumes come from Segment Statistics (``stats.csv``) and, for a series not measured yet, from
+    ``analysis.json``. Both count the same voxels of the same label files, so the numbers are
+    identical, and a series segmented on the cluster is on the dashboard before Slicer has
+    measured it."""
     row = series_columns(state["series"], tracking)
     ok = [t for t, e in state.get("models", {}).items() if e.get("status") == "ok"]
     row["models_ok"] = len(ok)
     row["models_failed"] = sum(1 for e in state.get("models", {}).values() if e.get("status") == "failed")
     analysis = analysis or {}
     cov = analysis.get("coverage") or {}
-    total = 0.0
+    total, any_volume = 0.0, False
+    measured = bool(stats_rows)
     for m in node_models(profile):
         cat = m["category"]
+        c = (analysis.get("categories") or {}).get(cat) or {}
         vol = next((r.get("volume_cm3") for r in stats_rows if r.get("role") == "nodes" and r.get("structure") == cat), "")
-        if vol == "" and m["task"] in ok:
+        if vol == "" and not measured:
+            vol = c.get("total_ml", "")                  # not measured yet
+        if vol == "" and m["task"] in ok and measured:
             vol = 0.0                                    # the model ran and found nothing
         row[f"{cat}_ml"] = vol
         if vol not in ("", None):
             total += float(vol)
-        c = (analysis.get("categories") or {}).get(cat) or {}
+            any_volume = True
         row[f"{cat}_nodes"] = c.get("n_nodes", "")
         row[f"{cat}_largest_ml"] = c.get("largest_ml", "")
         row[f"{cat}_specks"] = c.get("n_specks", "")
         fov = CATEGORY_FOV.get(cat)
         row[f"{cat}_region_in_fov"] = cov.get(fov, "") if fov else ""
-    row["total_node_ml"] = total if any(m["task"] in ok for m in node_models(profile)) else ""
+    row["total_node_ml"] = total if any_volume else ""
     organs = analysis.get("organs") or {}
     for m in organ_models(profile):
         slug = task_slug(m["task"])
         for organ in profile["organs"]:
             vol = next((r.get("volume_cm3") for r in stats_rows if r.get("role") == "organs"
                         and r.get("model") == m["task"] and r.get("structure") == organ), "")
+            o = (organs.get(m["task"]) or {}).get(organ) or {}
+            if vol == "" and not measured:
+                vol = o.get("ml", "")                    # not measured yet
             if vol == "" and m["task"] not in ok:
                 continue
             row[f"{organ}_ml__{slug}"] = vol
-            o = (organs.get(m["task"]) or {}).get(organ) or {}
             row[f"{organ}_node_overlap_ml__{slug}"] = o.get("node_overlap_ml", "")
             row[f"{organ}_minus_nodes_ml__{slug}"] = o.get("minus_nodes_ml", "")
     for k, v in cov.items():

@@ -206,6 +206,19 @@ class TestSummaries:
         assert "echarts" in html and "A12345" in html and "%%" not in html
         assert "cdn" not in html.split("<script>", 2)[1][:200].lower()   # the library is inlined
 
+    def test_a_series_not_measured_yet_takes_its_volumes_from_the_analysis(self, tmp_path):
+        # segmented on the cluster, Segment Statistics not run yet: analyze.py counted the same
+        # voxels; a category it has no record of is blank, not "found nothing"
+        _series(tmp_path, REC, ["lnq:mediastinal-v1", "lnq:axillary-v1", "ts.v3:total"], [],
+                {"categories": {"mediastinal": {"total_ml": 9.5, "n_nodes": 3, "largest_ml": 6.0, "n_specks": 0}},
+                 "organs": {"ts.v3:total": {"spleen": {"ml": 410.0, "node_overlap_ml": 0.0,
+                                                       "minus_nodes_ml": 410.0}}}})
+        batch.rebuild_summaries(tmp_path, PROFILE)
+        row = batch.read_csv(tmp_path / "summary_series.csv")[0]
+        assert row["mediastinal_ml"] == "9.5" and row["total_node_ml"] == "9.5"
+        assert row["axillary_ml"] == ""
+        assert row["spleen_ml__ts_v3_total"] == "410" and row["mediastinal_nodes"] == "3"
+
     def test_a_clinical_sheet_without_accession_numbers_is_reported(self, tmp_path):
         p = tmp_path / "c.csv"
         p.write_text("Patient,SPD\n1,2\n")
